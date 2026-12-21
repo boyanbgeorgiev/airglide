@@ -61,6 +61,7 @@ class Bridge(QObject):
     status = Signal(str)
     level = Signal(float)
     heard = Signal(str)
+    partial = Signal(str)
     ask = Signal(str)
     point = Signal(float, float, str)
     shortcut = Signal(str)
@@ -113,13 +114,13 @@ class Bar(QWidget):
 
         self.mic = QToolButton()
         self.mic.setText("🎤")
-        self.mic.setToolTip("Говори (Meta+Alt+V)")
+        self.mic.setToolTip("Говори; натисни пак, когато си готов (Meta+Alt+V)")
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Попитай или кажи какво да направя…  (Esc скрива)")
         self.edit.returnPressed.connect(self._submit)
         self.stop = QToolButton()
         self.stop.setText("■")
-        self.stop.setToolTip("Спри (Esc)")
+        self.stop.setToolTip("Спри / откажи (Esc)")
         self.stop.hide()
         self.gear = QToolButton()
         self.gear.setText("⋯")
@@ -402,6 +403,7 @@ class Airglide(QObject):
         b.status.connect(lambda t: self.bar.set_reply(t, "#aab3d6"))
         b.level.connect(self._on_level)
         b.heard.connect(self._on_heard)
+        b.partial.connect(self._on_partial)
         b.ask.connect(self._on_ask)
         b.point.connect(self.pointer.show_at)
         b.shortcut.connect(self._on_shortcut)
@@ -451,6 +453,7 @@ class Airglide(QObject):
 
         # Load the speech model in the background so the first "talk" is quick.
         threading.Thread(target=lambda: _safe(self.listener.load), daemon=True).start()
+        self._warm_model()
 
     # ----------------------------------------------------------- showing
     def eventFilter(self, obj, ev):
@@ -496,10 +499,7 @@ class Airglide(QObject):
         if action == "toggle":
             self.toggle()
         elif action == "talk":
-            if self.bar.listening:
-                self.listener.stop()
-            else:
-                self.talk()
+            self.talk()  # starts dictation, or finishes it when already listening
         elif action == "show":
             self.show_bar()
         elif action == "quit":
@@ -508,7 +508,7 @@ class Airglide(QObject):
     # ----------------------------------------------------------- voice
     def talk(self):
         if self.bar.listening:
-            self.listener.stop()
+            self.finish_talking()
             return
         if self.bar.busy:
             self.stop()
@@ -516,14 +516,13 @@ class Airglide(QObject):
             self.show_bar()
         self.speaker.stop()
         self.bar.set_listening(True)
-        self.bar.set_reply("Слушам…", "#ff9aa6")
+        self.bar.set_reply("Слушам… Когато си готов: ● или Meta+Alt+V. Esc отказва.", "#ff9aa6")
+        listener = self.listener
 
         def run():
             try:
-                pcm = self.listener.record(on_level=lambda v: self.bridge.level.emit(v))
-                if pcm:
-                    self.bridge.status.emit("Разпознавам…")
-                text = self.listener.transcribe(pcm)
+                text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
+                                       on_partial=lambda t: self.bridge.partial.emit(t))
                 self.bridge.heard.emit(text)
             except Exception as e:
                 traceback.print_exc()
@@ -532,10 +531,21 @@ class Airglide(QObject):
 
         threading.Thread(target=run, daemon=True).start()
 
+    def finish_talking(self):
+        """The person is done: stop recording and send what they said."""
+        self.listener.stop()
+        self.bar.set_reply("Разпознавам последното…", "#aab3d6")
+
+    def _on_partial(self, text: str):
+        if self.bar.listening:
+            self.bar.set_reply("„" + text + "“", "#ffd0d6")
+
     def _on_level(self, v: float):
         self.bar.level = v
 
     def _on_heard(self, text: str):
+        if not self.bar.listening and not text:
+            return  # cancelled with Esc / ■
         self.bar.set_listening(False)
         if not text:
             self.bar.set_reply("Не чух нищо.", "#aab3d6")
@@ -562,7 +572,10 @@ class Airglide(QObject):
 
     def stop(self):
         self.cancel.set()
-        self.listener.stop()
+        if self.bar.listening:
+            self.listener.stop(discard=True)
+            self.bar.set_listening(False)
+            self.bar.set_reply("Отказах.", "#aab3d6")
         self.speaker.stop()
         if self.agent:
             self.agent.cancel.set()
@@ -630,6 +643,14 @@ class Airglide(QObject):
             self.agent = Agent(self.settings, key, env)
         self.agent.settings = self.settings
         return self.agent.run(text)
+
+    def _warm_model(self):
+        """Start Claude Code ahead of time so the first request answers quickly."""
+        if self.settings.effective_backend() == "subscription":
+            from .claude_code import CodeAgent
+            if self.code_agent is None:
+                self.code_agent = CodeAgent(self.settings, lambda: self.target)
+            threading.Thread(target=self.code_agent.warm, daemon=True).start()
 
     def new_conversation(self):
         if self.agent:
@@ -762,7 +783,10 @@ class Airglide(QObject):
                 self.listener = Listener(self.settings.whisper_model, self.settings.voice_language)
                 threading.Thread(target=lambda: _safe(self.listener.load), daemon=True).start()
             self.agent = None
+            if self.code_agent:
+                self.code_agent.close()
             self.code_agent = None
+            self._warm_model()
             if where:
                 self.tray.showMessage("Airglide", "Ключът е запазен " + ("в KWallet." if where == "keyring"
                                                                         else "във файл (без KWallet)."))
@@ -792,6 +816,8 @@ class Airglide(QObject):
 
     def quit(self):
         self.stop()
+        if self.code_agent:
+            self.code_agent.close()
         self.tray.hide()
         self.vin.close()
         self.app.quit()

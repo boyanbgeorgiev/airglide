@@ -1,8 +1,15 @@
-"""Listening (microphone + faster-whisper, on this computer) and speaking (espeak-ng)."""
+"""Listening (microphone + faster-whisper, on this computer) and speaking (espeak-ng).
+
+Dictation runs until the person stops it. While they talk, every phrase that
+ends in a short pause is transcribed in the background, so the text appears as
+they go and only the last phrase is left to do when they stop.
+"""
 from __future__ import annotations
 
 import array
 import math
+import os
+import queue
 import re
 import shutil
 import subprocess
@@ -10,90 +17,133 @@ import threading
 import time
 
 RATE = 16000
-CHUNK = 1600  # 0.1 s of 16-bit mono
+CHUNK = 1600            # 0.1 s of 16-bit mono
+PHRASE_PAUSE = 0.7      # seconds of quiet that end a phrase
+MIN_PHRASE = 0.5        # seconds of audio worth sending on its own
+MAX_PHRASE = 20.0       # cut long phrases even without a pause
+BYTES_PER_SEC = RATE * 2
+
+HALLUCINATIONS = re.compile(
+    r"(?i)\W*(thank you|thanks for watching|субтитри.*|абонирайте се.*|благодаря за гледането.*)?\W*")
 
 
 class Listener:
-    """Records until the person stops talking (or stop() is called), then transcribes."""
-
     def __init__(self, model_size: str = "small", language: str = ""):
         self.model_size = model_size
         self.language = language or None
         self._model = None
         self._model_lock = threading.Lock()
-        self._proc: subprocess.Popen | None = None
         self._stop = threading.Event()
+        self._discard = False
 
     # Loading takes a few seconds (and downloads the model the first time).
     def load(self) -> None:
         with self._model_lock:
             if self._model is None:
                 from faster_whisper import WhisperModel
-                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8")
+                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8",
+                                           cpu_threads=max(2, (os.cpu_count() or 4) - 1))
 
-    def stop(self) -> None:
+    def stop(self, discard: bool = False) -> None:
+        """End the dictation. discard=True throws the words away."""
+        self._discard = discard
         self._stop.set()
 
-    def record(self, on_level=None, max_seconds: float = 30.0, silence_after: float = 1.3,
-               wait_for_speech: float = 6.0) -> bytes:
-        """Returns raw 16 kHz mono s16 audio. on_level(0..1) is called ~10 times a second."""
-        self._stop.clear()
-        cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
-        if not shutil.which("pw-record"):
-            cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        audio = bytearray()
-        started = time.time()
-        heard_at = None
-        noise = None
-        try:
-            while not self._stop.is_set():
-                data = self._proc.stdout.read(CHUNK * 2)
-                if not data:
-                    break
-                audio += data
-                samples = array.array("h", data)
-                rms = math.sqrt(sum(s * s for s in samples) / max(len(samples), 1))
-                # Track the room's noise floor during the first half second.
-                if noise is None or time.time() - started < 0.5:
-                    noise = rms if noise is None else (noise * 0.8 + rms * 0.2)
-                threshold = max(noise * 2.5, 500)
-                if on_level:
-                    on_level(min(1.0, rms / 6000))
-                now = time.time()
-                if rms > threshold:
-                    heard_at = now
-                if heard_at is None and now - started > wait_for_speech:
-                    break
-                if heard_at is not None and now - heard_at > silence_after:
-                    break
-                if now - started > max_seconds:
-                    break
-        finally:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-        if heard_at is None:
-            return b""
-        return bytes(audio)
-
-    def transcribe(self, pcm: bytes) -> str:
-        if not pcm:
-            return ""
+    def _transcribe(self, pcm: bytes, prompt: str) -> str:
         import numpy as np
         self.load()
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-        segments, _info = self._model.transcribe(
+        segments, _ = self._model.transcribe(
             samples, language=self.language, beam_size=1, vad_filter=True,
-            initial_prompt="Airglide, отвори, затвори, нов таб, open, close, new tab, Zen, Viber.",
+            condition_on_previous_text=False,
+            initial_prompt=(prompt[-200:] if prompt else
+                            "Airglide, отвори, затвори, нов таб, open, close, new tab, Zen, Viber."),
         )
         text = " ".join(s.text.strip() for s in segments).strip()
-        # Whisper sometimes "hears" these in silence.
-        if re.fullmatch(r"(?i)\W*(thank you|thanks for watching|субтитри.*|абонирайте се.*)?\W*", text):
+        return "" if HALLUCINATIONS.fullmatch(text) else text
+
+    def listen(self, on_level=None, on_partial=None, max_seconds: float = 600.0) -> str:
+        """Record until stop(); returns the whole text ('' if discarded or silent)."""
+        self._stop.clear()
+        self._discard = False
+        cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+        if not shutil.which("pw-record"):
+            cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+        texts: list[str] = []
+        jobs: queue.Queue = queue.Queue()
+
+        def worker():
+            while True:
+                pcm = jobs.get()
+                if pcm is None:
+                    return
+                try:
+                    t = self._transcribe(pcm, " ".join(texts))
+                except Exception:
+                    t = ""
+                if t:
+                    texts.append(t)
+                    if on_partial:
+                        on_partial(" ".join(texts))
+
+        th = threading.Thread(target=worker, daemon=True)
+        th.start()
+
+        phrase = bytearray()
+        started = time.time()
+        noise = None
+        heard_in_phrase = False
+        quiet_since = None
+        # Read in a thread so stop() takes effect at once, even between audio chunks.
+        chunks: queue.Queue = queue.Queue()
+        threading.Thread(target=lambda: [chunks.put(d) for d in iter(lambda: proc.stdout.read(CHUNK * 2), b"")]
+                         + [chunks.put(None)], daemon=True).start()
+        try:
+            while not self._stop.is_set() and time.time() - started < max_seconds:
+                try:
+                    data = chunks.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if data is None:
+                    break
+                phrase += data
+                samples = array.array("h", data)
+                rms = math.sqrt(sum(s * s for s in samples) / max(len(samples), 1))
+                if noise is None or time.time() - started < 0.5:
+                    noise = rms if noise is None else (noise * 0.8 + rms * 0.2)
+                if on_level:
+                    on_level(min(1.0, rms / 6000))
+                loud = rms > max(noise * 2.5, 500)
+                now = time.time()
+                if loud:
+                    heard_in_phrase = True
+                    quiet_since = None
+                elif quiet_since is None:
+                    quiet_since = now
+                length = len(phrase) / BYTES_PER_SEC
+                paused = quiet_since is not None and now - quiet_since >= PHRASE_PAUSE
+                if heard_in_phrase and length >= MIN_PHRASE and (paused or length >= MAX_PHRASE):
+                    jobs.put(bytes(phrase))
+                    phrase = bytearray()
+                    heard_in_phrase = False
+                elif not heard_in_phrase and length > 3.0:
+                    phrase = phrase[-int(0.5 * BYTES_PER_SEC):]  # keep a little lead-in only
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if self._discard:
+            jobs.put(None)
             return ""
-        return text
+        if heard_in_phrase:
+            jobs.put(bytes(phrase))
+        jobs.put(None)
+        th.join()
+        return " ".join(texts).strip()
 
 
 class Speaker:

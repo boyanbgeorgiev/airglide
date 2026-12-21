@@ -1,19 +1,21 @@
 """Backend 2: Claude Code in headless mode, on the person's Claude subscription.
 
-Each request runs `claude -p` with only Airglide's desktop tools (an MCP server),
-no built-in tools, no user settings or plugins. Usage counts toward the
-subscription's limits, shared with Claude Code and claude.ai.
+One `claude -p` process stays running (started ahead of time), so a request
+pays no start-up cost and follow-ups keep their context. It has only
+Airglide's desktop tools (an MCP server): no built-in tools, no user settings
+or plugins. Usage counts toward the subscription's limits, shared with
+Claude Code and claude.ai.
 """
 from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import threading
 import time
-import uuid
 from pathlib import Path
 
 from .agent import SESSION_IDLE, SYSTEM as API_SYSTEM, request_context
@@ -23,6 +25,8 @@ SYSTEM = API_SYSTEM.replace(
     "with the computer tools, plus tools to open apps",
     "with the airglide tools (screenshot, click, type_text, key, scroll, drag), plus tools to open apps",
 ) + "\n\nCoordinates are pixels in the latest screenshot. Take a screenshot before clicking."
+
+MAX_SHOTS = 15   # screenshots in one conversation before the next request starts fresh
 
 STATUS_FOR_TOOL = {
     "screenshot": "Гледам екрана…", "zoom": "Гледам отблизо…", "click": "Кликвам…", "type_text": "Пиша…",
@@ -46,9 +50,13 @@ class CodeAgent:
         self.settings = settings
         self.target_info = target_info
         self.cancel = threading.Event()
+        self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
-        self.session_id: str | None = None
+        self.events: queue.Queue = queue.Queue()
+        self.gen = 0             # which process an event came from
         self.last_used = 0.0
+        self.shots = 0
+        self.stderr_tail: list[str] = []
         self.workdir = DATA_DIR / "claude-work"
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.mcp_file = self.workdir / "mcp.json"
@@ -57,41 +65,117 @@ class CodeAgent:
             "type": "stdio", "command": sys.executable, "args": ["-m", "airglide.mcp_server"],
             "env": {"PYTHONPATH": app_root}}}}))
 
+    # ------------------------------------------------------------ process
+    def _spawn(self) -> None:
+        exe = claude_path()
+        if not exe:
+            raise FileNotFoundError("claude")
+        cmd = [exe, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+               "--tools", "", "--strict-mcp-config", "--mcp-config", str(self.mcp_file),
+               "--allowedTools", "mcp__airglide", "--permission-mode", "dontAsk",
+               "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
+               "--system-prompt", SYSTEM, "--effort", self.settings.effort]
+        if self.settings.code_model:
+            cmd += ["--model", self.settings.code_model]
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")}
+        self.gen += 1
+        gen = self.gen
+        self.stderr_tail = []
+        proc = subprocess.Popen(cmd, cwd=self.workdir, env=env, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
+
+        def read_out():
+            for line in proc.stdout:
+                self.events.put((gen, line))
+            self.events.put((gen, None))
+
+        def read_err():
+            for line in proc.stderr:
+                self.stderr_tail = (self.stderr_tail + [line.rstrip()])[-20:]
+
+        threading.Thread(target=read_out, daemon=True).start()
+        threading.Thread(target=read_err, daemon=True).start()
+        self.proc = proc
+        self.shots = 0
+
+    def _kill(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+    def warm(self) -> None:
+        """Start the process now so the first request does not wait for it."""
+        with self.lock:
+            if self.proc is None or self.proc.poll() is not None:
+                try:
+                    self._spawn()
+                except FileNotFoundError:
+                    pass
+
+    def _rewarm(self) -> None:
+        threading.Thread(target=self.warm, daemon=True).start()
+
     def reset(self) -> None:
-        self.session_id = None
+        with self.lock:
+            self._kill()
+        self._rewarm()
+
+    def close(self) -> None:
+        with self.lock:
+            self._kill()
 
     def stop(self) -> None:
         self.cancel.set()
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
 
+    # ------------------------------------------------------------ requests
     def run(self, request: str, status) -> str:
-        exe = claude_path()
-        if not exe:
+        if not claude_path():
             return "Не намирам Claude Code (командата claude). Инсталирай го или избери API ключ в Настройки."
         self.cancel.clear()
-        resume = self.session_id and time.time() - self.last_used < SESSION_IDLE
-        prompt = f"{request_context(self.target_info())}\n{request}"
-        cmd = [exe, "-p", prompt, "--output-format", "stream-json", "--verbose",
-               "--tools", "", "--strict-mcp-config", "--mcp-config", str(self.mcp_file),
-               "--allowedTools", "mcp__airglide", "--permission-mode", "dontAsk",
-               "--setting-sources", "", "--disable-slash-commands",
-               "--system-prompt", SYSTEM, "--effort", self.settings.effort,
-               "--max-turns", str(self.settings.max_steps)]
-        if self.settings.code_model:
-            cmd += ["--model", self.settings.code_model]
-        if resume:
-            cmd += ["--resume", self.session_id]
-        else:
-            self.session_id = str(uuid.uuid4())
-            cmd += ["--session-id", self.session_id]
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")}
+        with self.lock:
+            stale = time.time() - self.last_used > SESSION_IDLE and self.last_used > 0
+            if self.proc is not None and (stale or self.shots >= MAX_SHOTS):
+                self._kill()   # start a fresh conversation
+            if self.proc is None or self.proc.poll() is not None:
+                self._spawn()
+            proc, gen = self.proc, self.gen
+            msg = {"type": "user", "message": {"role": "user",
+                                               "content": f"{request_context(self.target_info())}\n{request}"}}
+            try:
+                proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError):
+                self._kill()
+                return "Claude Code спря неочаквано. Опитай пак."
         status("Мисля…")
-        self.proc = subprocess.Popen(cmd, cwd=self.workdir, env=env, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        final, error, texts = None, None, []
-        for line in self.proc.stdout:
+        texts: list[str] = []
+        while True:
+            if self.cancel.is_set():
+                # Stopping mid-task: end this process; a fresh one starts in the background.
+                with self.lock:
+                    self._kill()
+                self._rewarm()
+                self.last_used = time.time()
+                return "Спрях."
+            try:
+                ev_gen, line = self.events.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if ev_gen != gen:
+                continue
+            if line is None:
+                with self.lock:
+                    self._kill()
+                err = " ".join(self.stderr_tail)[-300:]
+                low = err.lower()
+                if "login" in low or "auth" in low:
+                    return "Claude Code не е логнат. Пусни `claude` в терминал и влез с акаунта си."
+                return f"Claude Code спря неочаквано. {err}".strip()
             try:
                 ev = json.loads(line)
             except ValueError:
@@ -104,29 +188,17 @@ class CodeAgent:
                         status(block["text"].strip()[:140])
                     elif block.get("type") == "tool_use":
                         short = block.get("name", "").split("__")[-1]
+                        if short == "screenshot":
+                            self.shots += 1
                         status(STATUS_FOR_TOOL.get(short, "Работя…"))
             elif kind == "result":
-                if ev.get("is_error") or ev.get("subtype") != "success":
-                    error = ev.get("result") or ev.get("subtype")
-                else:
-                    final = ev.get("result")
-        self.proc.wait()
-        err_text = self.proc.stderr.read() if self.proc.stderr else ""
-        self.last_used = time.time()
-        if self.cancel.is_set():
-            return "Спрях."
-        if final:
-            return final.strip()
-        if error == "error_max_turns":
-            return "Спрях — стъпките свършиха. Кажи ми, ако да продължа."
-        if error:
-            low = str(error).lower()
-            if "limit" in low and ("usage" in low or "reset" in low):
-                return f"Лимитът на абонамента е изчерпан засега: {error}"
-            if "login" in low or "auth" in low:
-                return "Claude Code не е логнат. Пусни `claude` в терминал и влез с акаунта си."
-            return f"Claude Code върна грешка: {str(error)[:200]}"
-        if texts:
-            return texts[-1]
-        self.session_id = None
-        return f"Claude Code спря без отговор. {err_text.strip()[:200]}"
+                self.last_used = time.time()
+                if not ev.get("is_error") and ev.get("subtype") == "success":
+                    return (ev.get("result") or (texts[-1] if texts else "Готово.")).strip()
+                error = str(ev.get("result") or ev.get("subtype") or "")
+                low = error.lower()
+                if "limit" in low and ("usage" in low or "reset" in low):
+                    return f"Лимитът на абонамента е изчерпан засега: {error}"
+                if error == "error_max_turns":
+                    return "Спрях — стъпките свършиха. Кажи ми, ако да продължа."
+                return f"Claude Code върна грешка: {error[:200]}"
