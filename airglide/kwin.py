@@ -1,0 +1,252 @@
+"""Talk to KWin: run a small script and get its answer back over D-Bus.
+
+KWin scripts cannot return values, so each script calls back into a D-Bus
+object this process owns. The bus loop runs on a GLib thread.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import uuid
+
+import dbus
+import dbus.service
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+
+BUS_NAME = "org.airglide.Linux"
+OBJ_PATH = "/KWinReply"
+IFACE = "org.airglide.KWinReply"
+
+_lock = threading.Lock()
+_started = False
+_waiters: dict[str, tuple[threading.Event, list]] = {}
+_bus: dbus.SessionBus | None = None
+_handlers: dict[str, callable] = {}
+
+
+class _Reply(dbus.service.Object):
+    @dbus.service.method(IFACE, in_signature="ss", out_signature="")
+    def result(self, token, payload):
+        waiter = _waiters.get(str(token))
+        if waiter:
+            waiter[1].append(str(payload))
+            waiter[0].set()
+
+    @dbus.service.method(IFACE, in_signature="s", out_signature="")
+    def command(self, name):
+        handler = _handlers.get(str(name))
+        if handler:
+            handler()
+
+
+def on_command(name: str, handler) -> None:
+    """Called (on the GLib thread) when `airglide <name>` is run while the app is open."""
+    _handlers[name] = handler
+
+
+def start() -> None:
+    """Start the bus loop once and export the reply object on this connection."""
+    global _started, _bus
+    with _lock:
+        if _started:
+            return
+        import dbus.mainloop.glib
+        dbus.mainloop.glib.threads_init()
+        DBusGMainLoop(set_as_default=True)
+        _bus = dbus.SessionBus()
+        _Reply(_bus, OBJ_PATH)
+        loop = GLib.MainLoop()
+        threading.Thread(target=loop.run, daemon=True, name="glib").start()
+        _started = True
+
+
+_name = None
+
+
+def claim_name() -> bool:
+    """Take the app's well-known bus name. False if another airglide already has it."""
+    global _name
+    start()
+    if _bus.name_has_owner(BUS_NAME):
+        return False
+    _name = dbus.service.BusName(BUS_NAME, _bus, do_not_queue=True)
+    return True
+
+
+def send_command(name: str) -> bool:
+    """Ask a running airglide to do something (used by the hotkey launcher)."""
+    try:
+        bus = dbus.SessionBus()
+        obj = bus.get_object(BUS_NAME, OBJ_PATH)
+        obj.command(name, dbus_interface=IFACE)
+        return True
+    except dbus.DBusException:
+        return False
+
+
+def run(js_body: str, timeout: float = 3.0):
+    """Run JS in KWin. The body must call reply(value) exactly once; value is JSON-encoded."""
+    start()
+    token = uuid.uuid4().hex
+    ev = threading.Event()
+    box: list = []
+    _waiters[token] = (ev, box)
+    script = (
+        "function reply(v){callDBus('%s','%s','%s','result','%s',JSON.stringify(v));}\n"
+        "try {\n%s\n} catch (e) { reply({error: String(e)}); }\n"
+    ) % (_bus.get_unique_name(), OBJ_PATH, IFACE, token, js_body)
+    fd, path = tempfile.mkstemp(prefix="airglide-", suffix=".js")
+    plugin = "airglide_" + token[:12]
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(script)
+        kwin = _bus.get_object("org.kde.KWin", "/Scripting")
+        sid = kwin.loadScript(path, plugin, dbus_interface="org.kde.kwin.Scripting", signature="ss")
+        script_obj = _bus.get_object("org.kde.KWin", f"/Scripting/Script{int(sid)}")
+        script_obj.run(dbus_interface="org.kde.kwin.Script")
+        ev.wait(timeout)
+    finally:
+        try:
+            _bus.get_object("org.kde.KWin", "/Scripting").unloadScript(
+                plugin, dbus_interface="org.kde.kwin.Scripting")
+        except dbus.DBusException:
+            pass
+        os.unlink(path)
+        _waiters.pop(token, None)
+    if not box:
+        raise TimeoutError("KWin did not answer")
+    value = json.loads(box[0])
+    if isinstance(value, dict) and "error" in value and len(value) == 1:
+        raise RuntimeError("KWin script: " + value["error"])
+    return value
+
+
+WINDOW_FIELDS = """
+function info(w){ return {id: String(w.internalId), title: w.caption, app: w.resourceClass,
+  desktopFile: w.desktopFileName, pid: w.pid, active: w === workspace.activeWindow,
+  minimized: w.minimized, x: w.frameGeometry.x, y: w.frameGeometry.y,
+  w: w.frameGeometry.width, h: w.frameGeometry.height}; }
+function normal(w){ return w.normalWindow && !w.skipTaskbar; }
+"""
+
+
+def cursor() -> tuple[int, int]:
+    v = run("reply([workspace.cursorPos.x, workspace.cursorPos.y]);")
+    return int(v[0]), int(v[1])
+
+
+def windows() -> list[dict]:
+    """Normal windows, topmost first."""
+    return run(WINDOW_FIELDS + """
+var list = workspace.stackingOrder.filter(normal).map(info); list.reverse(); reply(list);""")
+
+
+def active_window() -> dict | None:
+    return run(WINDOW_FIELDS + "var w = workspace.activeWindow; reply(w ? info(w) : null);")
+
+
+def activate(window_id: str) -> bool:
+    return bool(run(WINDOW_FIELDS + """
+var id = %s; var found = false;
+workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === id) {
+  if (w.minimized) w.minimized = false; workspace.activeWindow = w; found = true; } });
+reply(found);""" % json.dumps(window_id)))
+
+
+def close_window(window_id: str) -> bool:
+    return bool(run(WINDOW_FIELDS + """
+var id = %s; var found = false;
+workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === id) { w.closeWindow(); found = true; } });
+reply(found);""" % json.dumps(window_id)))
+
+
+def screens() -> list[dict]:
+    return run("""reply(workspace.screens.map(function(s){ return {name: s.name,
+      x: s.geometry.x, y: s.geometry.y, w: s.geometry.width, h: s.geometry.height,
+      scale: s.devicePixelRatio}; }));""")
+
+
+def set_minimized(window_id: str, value: bool = True) -> bool:
+    return bool(run(WINDOW_FIELDS + """
+var id = %s; var found = false;
+workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === id) { w.minimized = %s; found = true; } });
+reply(found);""" % (json.dumps(window_id), "true" if value else "false")))
+
+
+def toggle_maximized(window_id: str) -> bool:
+    return bool(run(WINDOW_FIELDS + """
+var id = %s; var found = false;
+workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === id) {
+  var area = workspace.clientArea(KWin.MaximizeArea, w);
+  var full = Math.abs(w.frameGeometry.width - area.width) < 4 && Math.abs(w.frameGeometry.height - area.height) < 4;
+  w.setMaximize(!full, !full); found = true; } });
+reply(found);""" % json.dumps(window_id)))
+
+
+def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: int = 0,
+              activate: bool = False, screen_of: str | None = None) -> dict | None:
+    """Place one of airglide's own windows. Wayland apps cannot move themselves; KWin can.
+
+    mode 'bottom': centred near the bottom of the active screen (or of the screen holding
+    window `screen_of`); mode 'at': top-left at x, y in desktop pixels.
+    """
+    return run("""
+var caption = %s, mode = %s, W = %d, H = %d, X = %d, Y = %d, act = %s, ref = %s;
+var me = null;
+workspace.stackingOrder.forEach(function(w){ if (w.resourceClass === "airglide" && w.caption === caption) me = w; });
+if (!me) { reply(null); } else {
+  var screen = workspace.activeScreen;
+  if (ref) workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === ref) screen = w.output; });
+  if (mode === "bottom") {
+    var area = workspace.clientArea(KWin.MaximizeArea, screen, workspace.currentDesktop);
+    X = Math.round(area.x + (area.width - W) / 2); Y = Math.round(area.y + area.height - H - 18);
+  }
+  me.frameGeometry = {x: X, y: Y, width: W, height: H};
+  me.keepAbove = true; me.skipTaskbar = true; me.skipSwitcher = true; me.skipPager = true;
+  me.onAllDesktops = true;
+  if (act) workspace.activeWindow = me;
+  if (!act && workspace.activeWindow === me) {
+    // A window that only shows something must not keep the keyboard.
+    var order = workspace.stackingOrder, back = null;
+    for (var i = order.length - 1; i >= 0; i--) {
+      var w = order[i];
+      if (w.resourceClass !== "airglide" && w.normalWindow && !w.minimized) { back = w; break; }
+    }
+    if (back) workspace.activeWindow = back;
+  }
+  reply({x: X, y: Y});
+}""" % (json.dumps(caption), json.dumps(mode), width, height, x, y,
+        "true" if activate else "false", json.dumps(screen_of)))
+
+
+SHORTCUT_COMPONENT = "airglide"
+_shortcut_handlers: dict[str, callable] = {}
+
+
+def register_shortcuts(shortcuts: dict[str, tuple[str, int]], handler) -> dict[str, bool]:
+    """shortcuts: action -> (friendly name, Qt key code). handler(action) runs on the GLib thread.
+
+    Uses KDE's kglobalaccel, so the keys also show up (and can be changed) in
+    System Settings > Shortcuts > Airglide.
+    """
+    start()
+    ka = dbus.Interface(_bus.get_object("org.kde.kglobalaccel", "/kglobalaccel"), "org.kde.KGlobalAccel")
+    out = {}
+    for action, (friendly, key) in shortcuts.items():
+        aid = dbus.Array([SHORTCUT_COMPONENT, action, "Airglide", friendly], signature="s")
+        ka.doRegister(aid)
+        # Flags: SetPresent (2). Without NoAutoloading a key the person changed is kept.
+        got = ka.setShortcut(aid, dbus.Array([key], signature="i"), dbus.UInt32(0x2))
+        out[action] = bool(len(got) and int(got[0]) != 0)
+
+    def pressed(component, action, *_):
+        if str(component) == SHORTCUT_COMPONENT:
+            handler(str(action))
+
+    _bus.add_signal_receiver(pressed, signal_name="globalShortcutPressed",
+                             dbus_interface="org.kde.kglobalaccel.Component",
+                             path="/component/" + SHORTCUT_COMPONENT)
+    return out

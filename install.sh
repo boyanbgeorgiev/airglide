@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Installs Airglide for the current user (no root needed if the system packages are there).
+set -euo pipefail
+SRC="$(cd "$(dirname "$0")" && pwd)"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/airglide"
+VENV="$DATA/venv"
+BIN="$HOME/.local/bin"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+
+missing=()
+python3 -c 'import PySide6' 2>/dev/null || missing+=(python3-pyside6)
+python3 -c 'import dbus' 2>/dev/null || missing+=(python3-dbus)
+python3 -c 'import gi' 2>/dev/null || missing+=(python3-gobject)
+python3 -c 'import PIL' 2>/dev/null || missing+=(python3-pillow)
+command -v spectacle >/dev/null || missing+=(spectacle)
+command -v wl-copy >/dev/null || missing+=(wl-clipboard)
+command -v pw-record >/dev/null || missing+=(pipewire-utils)
+command -v espeak-ng >/dev/null || missing+=(espeak-ng)
+command -v gtk-launch >/dev/null || missing+=(gtk3)
+if ((${#missing[@]})); then
+  echo "Липсват системни пакети. Инсталирай ги и пусни скрипта пак:"
+  echo "  sudo dnf install ${missing[*]}"
+  exit 1
+fi
+
+if [[ ! -w /dev/uinput ]]; then
+  echo "Airglide управлява клавиатурата и мишката през /dev/uinput, а нямаш достъп до него."
+  echo "Пусни веднъж:"
+  echo "  echo 'KERNEL==\"uinput\", TAG+=\"uaccess\"' | sudo tee /etc/udev/rules.d/60-airglide-uinput.rules"
+  echo "  sudo udevadm control --reload && sudo udevadm trigger /dev/uinput"
+  exit 1
+fi
+
+say "Python среда в $VENV"
+[[ -x "$VENV/bin/python" ]] || python3 -m venv --system-site-packages "$VENV"
+"$VENV/bin/pip" install -q --upgrade anthropic faster-whisper keyring
+
+say "Копирам приложението"
+rm -rf "$DATA/app"
+mkdir -p "$DATA/app"
+cp -r "$SRC/airglide" "$DATA/app/"
+find "$DATA/app" -name '__pycache__' -prune -exec rm -rf {} +
+
+mkdir -p "$BIN"
+cat > "$BIN/airglide" <<SH
+#!/bin/sh
+PYTHONPATH="$DATA/app" exec "$VENV/bin/python" -m airglide "\$@"
+SH
+chmod +x "$BIN/airglide"
+
+ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+mkdir -p "$ICONS"
+cp "$SRC/data/airglide.svg" "$ICONS/airglide.svg"
+
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$APPS"
+cat > "$APPS/airglide.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Airglide
+GenericName=Desktop assistant
+GenericName[bg]=Асистент за работния плот
+Comment=Talk or type; it answers and works in your apps
+Comment[bg]=Говори или пиши — отговаря и работи в приложенията ти
+Exec=$BIN/airglide show
+Icon=airglide
+Terminal=false
+Categories=Utility;
+Keywords=assistant;voice;ai;асистент;
+StartupNotify=false
+DESK
+
+AUTOSTART="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+mkdir -p "$AUTOSTART"
+sed 's#show$#background#' "$APPS/airglide.desktop" > "$AUTOSTART/airglide.desktop"
+echo "X-KDE-autostart-phase=2" >> "$AUTOSTART/airglide.desktop"
+update-desktop-database "$APPS" 2>/dev/null || true
+
+say "Модел за разпознаване на говор (свалят се ~480 MB само първия път)"
+"$VENV/bin/python" -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')" \
+  || echo "  (ще се свали при първото говорене)"
+
+say "Готово. Пускам Airglide…"
+"$BIN/airglide" quit >/dev/null 2>&1 || true
+sleep 1
+nohup "$BIN/airglide" show >/dev/null 2>&1 &
+echo
+echo "  Meta+Alt+G  — лентата (пиши)"
+echo "  Meta+Alt+V  — говори"
+echo "  Иконката в трея → Настройки… → Anthropic API ключ"
