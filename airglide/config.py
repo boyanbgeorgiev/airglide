@@ -16,7 +16,9 @@ KEYRING_USER = "anthropic-api-key"
 
 @dataclass
 class Settings:
-    model: str = "claude-opus-5-5"
+    backend: str = ""                # "subscription" (Claude Code), "api" (API key), "" = pick
+    code_model: str = ""             # model for the subscription backend; "" = the plan's default
+    model: str = "claude-opus-5-5"   # model for the API-key backend
     effort: str = "low"              # low is quick enough to feel like an assistant
     speak_replies: bool = False
     whisper_model: str = "small"     # tiny, base, small, medium
@@ -24,6 +26,12 @@ class Settings:
     max_steps: int = 30              # model turns per request
     confirm_risky: bool = True       # ask before closing, deleting, sending
     extra: dict = field(default_factory=dict)
+
+    def effective_backend(self) -> str:
+        if self.backend in ("subscription", "api"):
+            return self.backend
+        from .claude_code import logged_in
+        return "subscription" if logged_in() else "api"
 
     @classmethod
     def load(cls) -> "Settings":

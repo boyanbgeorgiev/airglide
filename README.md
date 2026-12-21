@@ -42,8 +42,13 @@
 „намери ми полет до Лондон в Zen“, „посочи къде се сменя паролата“.
 Claude вижда екрана (снимка при нужда), кликва, пише и сочи.
 
-- Ключ: иконата в трея → *Настройки…* → *Anthropic API ключ* (пази се в KWallet).
-- Моделът по подразбиране е `claude-opus-5-5` с ниско усилие (за бързина). Сменя се в настройките.
+Моделът може да идва от два източника (иконата в трея → *Настройки…* → *Модел от*):
+
+- **Claude абонамент** (по подразбиране, ако Claude Code е логнат). Airglide пуска `claude -p`
+  само с неговите инструменти за работния плот: без вградените инструменти на Claude Code,
+  без твоите настройки и плъгини. Ползва лимита на абонамента ти (общ с Claude Code и claude.ai).
+- **Anthropic API ключ**. Ползва кредитите в console.anthropic.com, моделът е `claude-opus-5-5`
+  с ниско усилие. Ключът се пази в KWallet.
 - Преди изпращане, изтриване, купуване или затваряне на нещо Airglide пита с бутони „Да / Не“.
 - Ако моделът откаже заявка по съображения за сигурност, тя автоматично се пуска на
   резервен модел (`fallbacks: "default"`).
@@ -57,7 +62,9 @@ Claude вижда екрана (снимка при нужда), кликва, �
 | прозорци, курсор, клавиши | `airglide/kwin.py` | KWin скриптове през D-Bus; глобални клавиши през kglobalaccel |
 | снимки, приложения, писане | `airglide/desktop.py` | `spectacle`; `.desktop` файлове; текстът се поставя през клипборда, затова работи с българската подредба |
 | команди без модел | `airglide/commands.py` | граматика на български и английски |
-| Claude | `airglide/agent.py` | Messages API, computer toolset + `open_app`, `switch_to_app`, `point_at`, `confirm_with_user` |
+| действия на Claude | `airglide/actions.py` | общи за двата източника: снимка, клик, писане, клавиши, приложения, показалец, потвърждение |
+| Claude през API ключ | `airglide/agent.py` | Messages API, computer toolset + собствени инструменти |
+| Claude през абонамента | `airglide/claude_code.py`, `airglide/mcp_server.py` | `claude -p` + MCP сървър, който говори с лентата през D-Bus |
 | говор | `airglide/speech.py` | `pw-record` + faster-whisper (локално), `espeak-ng` за гласа |
 
 Тестове: `python3 -m unittest discover -s tests -t .`

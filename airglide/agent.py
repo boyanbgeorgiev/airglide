@@ -1,22 +1,20 @@
-"""The model half: Claude sees the screen and works in apps through the computer toolset.
+"""Backend 1: the Anthropic API with an API key (billed from the Console credit).
 
-The loop is written by hand (not the SDK tool runner) so every action can be
-checked, confirmed with the person, or stopped before it runs.
+Claude sees the screen and works in apps through the computer toolset. The loop
+is written by hand (not the SDK tool runner) so every action can be checked,
+confirmed with the person, or stopped before it runs.
 """
 from __future__ import annotations
 
 import base64
 import datetime as dt
-import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable
 
 import anthropic
 
-from . import desktop, kwin
-from .commands import RISKY_KEYS
-from .inputdev import BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, VirtualInput
+from . import kwin
+from .actions import Cancelled, Env, Executor, ToolError
 
 HALT = "Not executed: an earlier computer action in this turn failed."
 SESSION_IDLE = 600          # seconds before a follow-up starts a fresh conversation
@@ -77,68 +75,57 @@ CUSTOM_TOOLS = [
 TOOLS = [{"type": "computer_toolset_20260801"}, *CUSTOM_TOOLS]
 
 
-@dataclass
-class Env:
-    """What the agent needs from the app around it. Callbacks are thread-safe."""
-    vin: VirtualInput
-    desktop_w: int
-    desktop_h: int
-    status: Callable[[str], None]
-    confirm: Callable[[str], bool]
-    point: Callable[[float, float, str], None]
-    focus_target: Callable[[], dict | None]   # puts keyboard focus back on the person's app
-    target_info: Callable[[], dict | None]
-
-
-class Cancelled(Exception):
-    pass
+def request_context(target: dict | None) -> str:
+    context = f"[{dt.datetime.now():%A %d %B %Y, %H:%M}"
+    if target:
+        context += f"; app in front: {target.get('app')} — \"{target.get('title', '')[:80]}\""
+    return context + "]"
 
 
 @dataclass
 class Session:
     messages: list = field(default_factory=list)
     last_used: float = 0.0
-    shots: int = 0
 
 
 class Agent:
     def __init__(self, settings, api_key: str, env: Env):
         self.settings = settings
         self.env = env
+        self.api_key = api_key
         self.client = anthropic.Anthropic(api_key=api_key, max_retries=2, timeout=120)
         self.session = Session()
-        self.shot: desktop.Shot | None = None
-        self.cancel = threading.Event()
+        self.ex = Executor(env, settings.confirm_risky)
         self.use_fallbacks = True
-        self.confirmed = False
+
+    @property
+    def cancel(self):
+        return self.ex.cancel
 
     def reset(self) -> None:
         self.session = Session()
+        self.ex.shots = 0
 
-    # ------------------------------------------------------------ loop
     def run(self, request: str) -> str:
-        self.cancel.clear()
-        self.confirmed = False
+        ex = self.ex
+        ex.cancel.clear()
+        ex.confirmed = False
+        ex.confirm_risky = self.settings.confirm_risky
         s = self.session
-        if time.time() - s.last_used > SESSION_IDLE or s.shots >= SESSION_MAX_SHOTS:
-            s = self.session = Session()
+        if time.time() - s.last_used > SESSION_IDLE or ex.shots >= SESSION_MAX_SHOTS:
+            self.reset()
+            s = self.session
         s.last_used = time.time()
         try:
-            c = kwin.cursor()
-            self.env.vin.pos = c
+            self.env.vin.pos = kwin.cursor()
         except Exception:
             pass
-
-        target = self.env.target_info()
-        context = f"[{dt.datetime.now():%A %d %B %Y, %H:%M}"
-        if target:
-            context += f"; app in front: {target.get('app')} — \"{target.get('title', '')[:80]}\""
-        context += "]"
-        s.messages.append({"role": "user", "content": f"{context}\n{request}"})
+        s.messages.append({"role": "user", "content": f"{request_context(self.env.target_info())}\n{request}"})
 
         final = ""
         for _ in range(self.settings.max_steps):
-            self._check()
+            if ex.cancel.is_set():
+                break
             self.env.status("Мисля…")
             resp = self._create(s.messages)
             s.messages.append({"role": "assistant", "content": resp.content})
@@ -158,22 +145,21 @@ class Agent:
             failed = False
             for tu in uses:
                 is_computer = getattr(tu, "toolset_name", None) == "computer"
-                if self.cancel.is_set():
+                if ex.cancel.is_set():
                     results.append(self._result(tu, "Stopped by the person.", error=True))
-                    continue
-                if failed and is_computer:
+                elif failed and is_computer:
                     results.append(self._result(tu, HALT, error=True))
-                    continue
-                try:
-                    results.append(self._execute(tu))
-                except Cancelled:
-                    results.append(self._result(tu, "Stopped by the person.", error=True))
-                except Exception as e:  # report it to the model, which can adapt
-                    failed = failed or is_computer
-                    results.append(self._result(tu, f"Error: {e}", error=True))
+                else:
+                    try:
+                        results.append(self._result(tu, self._content(ex.do(tu.name, dict(tu.input or {})))))
+                    except Cancelled:
+                        results.append(self._result(tu, "Stopped by the person.", error=True))
+                    except (ToolError, Exception) as e:  # the model sees it and can adapt
+                        failed = failed or is_computer
+                        results.append(self._result(tu, f"Error: {e}", error=True))
+            # Always answer every tool call, so the conversation stays valid for a follow-up.
             s.messages.append({"role": "user", "content": results})
-            if self.cancel.is_set():
-                # Keep the transcript valid; the model gets the "stopped" results next time.
+            if ex.cancel.is_set():
                 return "Спрях."
         else:
             final = final or "Спрях — стъпките свършиха. Кажи ми, ако да продължа."
@@ -193,6 +179,7 @@ class Agent:
         )
         if self.use_fallbacks:
             try:
+                # If a safety classifier declines, the API reruns the request on a fallback model.
                 return self.client.beta.messages.create(
                     betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
             except anthropic.BadRequestError as e:
@@ -201,9 +188,18 @@ class Agent:
                 self.use_fallbacks = False
         return self.client.beta.messages.create(**kwargs)
 
-    def _check(self) -> None:
-        if self.cancel.is_set():
-            raise Cancelled()
+    @staticmethod
+    def _content(parts: list):
+        if all(kind == "text" for kind, _ in parts):
+            return "\n".join(v for _, v in parts)
+        out = []
+        for kind, value in parts:
+            if kind == "image":
+                out.append({"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                        "data": base64.b64encode(value).decode()}})
+            else:
+                out.append({"type": "text", "text": value})
+        return out
 
     @staticmethod
     def _result(tu, content, error: bool = False) -> dict:
@@ -213,133 +209,3 @@ class Agent:
         if error:
             r["is_error"] = True
         return r
-
-    @staticmethod
-    def _image(data: bytes) -> list:
-        return [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
-                                             "data": base64.b64encode(data).decode()}}]
-
-    # ------------------------------------------------------------ actions
-    def _xy(self, coord) -> tuple[float, float]:
-        if self.shot is None:
-            self.shot = desktop.screenshot(self.env.desktop_w, self.env.desktop_h)
-        return self.shot.to_desktop(float(coord[0]), float(coord[1]))
-
-    def _risky(self, what: str) -> None:
-        if not self.settings.confirm_risky or self.confirmed:
-            return
-        if not self.env.confirm(what):
-            raise RuntimeError("The person declined this action. Do not retry it; ask what they want instead.")
-        self.confirmed = True
-
-    def _execute(self, tu) -> dict:
-        self._check()
-        name, args = tu.name, dict(tu.input or {})
-        vin = self.env.vin
-        if getattr(tu, "toolset_name", None) == "computer":
-            return self._computer(tu, name, args, vin)
-        if name == "open_app":
-            self.env.status(f"Отварям {args['name']}…")
-            w = desktop.find_window(args["name"])
-            if w:
-                kwin.activate(w["id"])
-                return self._result(tu, f"Already open; brought \"{w['title']}\" to the front.")
-            app = desktop.find_app(args["name"])
-            if not app:
-                return self._result(tu, f"No installed app matches '{args['name']}'.", error=True)
-            desktop.launch(app)
-            w = desktop.wait_for_window(app.name, timeout=10) or desktop.wait_for_window(args["name"], 2)
-            if w:
-                kwin.activate(w["id"])
-            return self._result(tu, f"Started {app.name}." + ("" if w else " Its window has not appeared yet."))
-        if name == "switch_to_app":
-            w = desktop.find_window(args["name"])
-            if not w:
-                return self._result(tu, f"No open window matches '{args['name']}'.", error=True)
-            kwin.activate(w["id"])
-            return self._result(tu, f"Switched to \"{w['title']}\".")
-        if name == "list_windows":
-            lines = []
-            shot = self.shot or desktop.screenshot(self.env.desktop_w, self.env.desktop_h)
-            self.shot = shot
-            for w in kwin.windows():
-                if desktop.is_own(w):
-                    continue
-                x, y = shot.to_image(w["x"], w["y"])
-                x2, y2 = shot.to_image(w["x"] + w["w"], w["y"] + w["h"])
-                lines.append(f"- {w['app']}: \"{w['title']}\"{' (active)' if w['active'] else ''}"
-                             f"{' (minimized)' if w['minimized'] else ''} at [{x},{y},{x2},{y2}]")
-            return self._result(tu, "\n".join(lines) or "No windows are open.")
-        if name == "point_at":
-            x, y = self._xy((args["x"], args["y"]))
-            self.env.point(x, y, args.get("label", ""))
-            return self._result(tu, "Shown.")
-        if name == "confirm_with_user":
-            ok = self.env.confirm(args["question"])
-            self.confirmed = ok
-            return self._result(tu, "approved" if ok else "declined")
-        return self._result(tu, f"Unknown tool {name}", error=True)
-
-    def _computer(self, tu, name, args, vin) -> dict:
-        text = args.get("text")
-        if name == "screenshot":
-            self.env.status("Гледам екрана…")
-            self.shot = desktop.screenshot(self.env.desktop_w, self.env.desktop_h)
-            self.session.shots += 1
-            return self._result(tu, self._image(self.shot.jpeg))
-        if name == "zoom":
-            if self.shot is None:
-                self.shot = desktop.screenshot(self.env.desktop_w, self.env.desktop_h)
-            return self._result(tu, self._image(desktop.zoom(args["region"], self.shot)))
-        if name == "cursor_position":
-            x, y = kwin.cursor()
-            if self.shot is None:
-                self.shot = desktop.screenshot(self.env.desktop_w, self.env.desktop_h)
-            ix, iy = self.shot.to_image(x, y)
-            return self._result(tu, f"X={ix}, Y={iy}")
-        if name == "wait":
-            end = time.time() + min(float(args.get("duration", 1)), 15)
-            while time.time() < end:
-                self._check()
-                time.sleep(0.1)
-            return self._result(tu, "OK")
-
-        # Everything below sends input, so the person's app must have focus, not this bar.
-        if name in ("type", "key", "hold_key"):
-            self.env.focus_target()
-        if name in ("left_click", "right_click", "middle_click", "double_click", "triple_click"):
-            coord = args.get("coordinate")
-            x, y = self._xy(coord) if coord else (None, None)
-            btn = {"right_click": BTN_RIGHT, "middle_click": BTN_MIDDLE}.get(name, BTN_LEFT)
-            count = {"double_click": 2, "triple_click": 3}.get(name, 1)
-            self.env.status("Кликвам…")
-            vin.click(x, y, btn=btn, count=count, mods=text)
-        elif name == "left_click_drag":
-            x0, y0 = self._xy(args["start_coordinate"])
-            x1, y1 = self._xy(args["coordinate"])
-            vin.drag(x0, y0, x1, y1, mods=text)
-        elif name == "mouse_move":
-            vin.glide(*self._xy(args["coordinate"]))
-        elif name == "left_mouse_down":
-            vin.button(BTN_LEFT, True)
-        elif name == "left_mouse_up":
-            vin.button(BTN_LEFT, False)
-        elif name == "scroll":
-            coord = args.get("coordinate")
-            x, y = self._xy(coord) if coord else (None, None)
-            vin.scroll(args["scroll_direction"], int(args.get("scroll_amount", 3)), x, y, mods=text)
-        elif name == "type":
-            self.env.status("Пиша…")
-            desktop.paste_text(vin, text or "", self.env.target_info())
-        elif name == "key":
-            combo = (text or "").strip()
-            if combo.lower().replace(" ", "") in RISKY_KEYS:
-                self._risky(f"Да натисна {combo}? Това може да затвори или изтрие нещо.")
-            self.env.status(f"Натискам {combo}…")
-            vin.press(combo, int(args.get("repeat", 1)))
-        elif name == "hold_key":
-            vin.hold(text or "", float(args.get("duration", 1)))
-        else:
-            raise RuntimeError(f"{name} is not supported here")
-        time.sleep(0.15)
-        return self._result(tu, "OK")

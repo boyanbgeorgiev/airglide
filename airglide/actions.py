@@ -1,0 +1,202 @@
+"""What Claude can do on the desktop, shared by both backends (API and Claude Code).
+
+Executor.do(name, args) runs one action and returns a list of parts:
+("text", str) or ("image", jpeg bytes). It raises ToolError for a result the
+model should see as an error, and Cancelled when the person pressed stop.
+"""
+from __future__ import annotations
+
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from . import desktop, kwin
+from .commands import RISKY_KEYS
+from .inputdev import BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, VirtualInput
+
+
+class ToolError(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+@dataclass
+class Env:
+    """What the actions need from the app around them. Callbacks are thread-safe."""
+    vin: VirtualInput
+    desktop_w: int
+    desktop_h: int
+    status: Callable[[str], None]
+    confirm: Callable[[str], bool]
+    point: Callable[[float, float, str], None]
+    focus_target: Callable[[], dict | None]   # puts keyboard focus back on the person's app
+    target_info: Callable[[], dict | None]
+
+
+# Computer toolset member names -> the same action under the Claude Code (MCP) names.
+CLICKS = {"left_click": (BTN_LEFT, 1), "right_click": (BTN_RIGHT, 1), "middle_click": (BTN_MIDDLE, 1),
+          "double_click": (BTN_LEFT, 2), "triple_click": (BTN_LEFT, 3)}
+
+
+class Executor:
+    def __init__(self, env: Env, confirm_risky: bool = True, max_edge: int = desktop.MAX_EDGE,
+                 max_tokens: int = desktop.MAX_TOKENS):
+        self.env = env
+        self.confirm_risky = confirm_risky
+        self.max_edge = max_edge
+        self.max_tokens = max_tokens
+        self.shot: desktop.Shot | None = None
+        self.shots = 0
+        self.cancel = threading.Event()
+        self.confirmed = False   # one approval covers the rest of the request
+
+    # ------------------------------------------------------------ helpers
+    def check(self) -> None:
+        if self.cancel.is_set():
+            raise Cancelled()
+
+    def take_shot(self) -> desktop.Shot:
+        self.shot = desktop.screenshot(self.env.desktop_w, self.env.desktop_h,
+                                       max_tokens=self.max_tokens, max_edge=self.max_edge)
+        self.shots += 1
+        return self.shot
+
+    def xy(self, x, y) -> tuple[float, float]:
+        if self.shot is None:
+            self.take_shot()
+        return self.shot.to_desktop(float(x), float(y))
+
+    def risky(self, what: str) -> None:
+        if not self.confirm_risky or self.confirmed:
+            return
+        if not self.env.confirm(what):
+            raise ToolError("The person declined this action. Do not retry it; ask what they want instead.")
+        self.confirmed = True
+
+    # ------------------------------------------------------------ actions
+    def do(self, name: str, args: dict) -> list:
+        self.check()
+        vin = self.env.vin
+        text = args.get("text")
+        if name == "screenshot":
+            self.env.status("Гледам екрана…")
+            s = self.take_shot()
+            return [("image", s.jpeg), ("text", f"Screenshot of the whole desktop, {s.width}×{s.height} px.")]
+        if name == "zoom":
+            if self.shot is None:
+                self.take_shot()
+            region = args.get("region") or [args["x0"], args["y0"], args["x1"], args["y1"]]
+            return [("image", desktop.zoom(region, self.shot))]
+        if name == "cursor_position":
+            x, y = kwin.cursor()
+            if self.shot is None:
+                self.take_shot()
+            ix, iy = self.shot.to_image(x, y)
+            return [("text", f"X={ix}, Y={iy}")]
+        if name == "wait":
+            end = time.time() + min(float(args.get("duration", args.get("seconds", 1))), 15)
+            while time.time() < end:
+                self.check()
+                time.sleep(0.1)
+            return [("text", "OK")]
+        if name == "open_app":
+            return self._open_app(args["name"])
+        if name == "switch_to_app":
+            w = desktop.find_window(args["name"])
+            if not w:
+                raise ToolError(f"No open window matches '{args['name']}'.")
+            kwin.activate(w["id"])
+            return [("text", f"Switched to \"{w['title']}\".")]
+        if name == "list_windows":
+            shot = self.shot or self.take_shot()
+            lines = []
+            for w in kwin.windows():
+                if desktop.is_own(w):
+                    continue
+                x, y = shot.to_image(w["x"], w["y"])
+                x2, y2 = shot.to_image(w["x"] + w["w"], w["y"] + w["h"])
+                lines.append(f"- {w['app']}: \"{w['title']}\"{' (active)' if w['active'] else ''}"
+                             f"{' (minimized)' if w['minimized'] else ''} at [{x},{y},{x2},{y2}]")
+            return [("text", "\n".join(lines) or "No windows are open.")]
+        if name == "point_at":
+            x, y = self.xy(args["x"], args["y"])
+            self.env.point(x, y, args.get("label", ""))
+            return [("text", "Shown.")]
+        if name == "confirm_with_user":
+            ok = self.env.confirm(args["question"])
+            self.confirmed = ok
+            return [("text", "approved" if ok else "declined")]
+
+        # Everything below sends input, so the person's app must have focus, not the bar.
+        if name in ("type", "type_text", "key", "hold_key"):
+            self.env.focus_target()
+        if name in CLICKS or name == "click":
+            if name == "click":
+                btn = {"right": BTN_RIGHT, "middle": BTN_MIDDLE}.get(args.get("button", "left"), BTN_LEFT)
+                count = int(args.get("clicks", 1))
+                x, y = self.xy(args["x"], args["y"])
+                mods = args.get("modifiers") or None
+            else:
+                btn, count = CLICKS[name]
+                coord = args.get("coordinate")
+                x, y = self.xy(*coord) if coord else (None, None)
+                mods = text
+            self.env.status("Кликвам…")
+            vin.click(x, y, btn=btn, count=count, mods=mods)
+        elif name in ("left_click_drag", "drag"):
+            if name == "drag":
+                x0, y0 = self.xy(args["from_x"], args["from_y"])
+                x1, y1 = self.xy(args["to_x"], args["to_y"])
+            else:
+                x0, y0 = self.xy(*args["start_coordinate"])
+                x1, y1 = self.xy(*args["coordinate"])
+            vin.drag(x0, y0, x1, y1, mods=text)
+        elif name == "mouse_move":
+            coord = args.get("coordinate") or (args["x"], args["y"])
+            vin.glide(*self.xy(*coord))
+        elif name == "left_mouse_down":
+            vin.button(BTN_LEFT, True)
+        elif name == "left_mouse_up":
+            vin.button(BTN_LEFT, False)
+        elif name == "scroll":
+            coord = args.get("coordinate")
+            if coord is None and args.get("x") is not None:
+                coord = (args["x"], args["y"])
+            x, y = self.xy(*coord) if coord else (None, None)
+            direction = args.get("scroll_direction") or args.get("direction", "down")
+            amount = int(args.get("scroll_amount", args.get("amount", 3)))
+            vin.scroll(direction, amount, x, y, mods=text or args.get("modifiers") or None)
+        elif name in ("type", "type_text"):
+            self.env.status("Пиша…")
+            desktop.paste_text(vin, text or "", self.env.target_info())
+        elif name == "key":
+            combo = (text or args.get("combo") or "").strip()
+            if combo.lower().replace(" ", "") in RISKY_KEYS:
+                self.risky(f"Да натисна {combo}? Това може да затвори или изтрие нещо.")
+            self.env.status(f"Натискам {combo}…")
+            vin.press(combo, int(args.get("repeat", 1)))
+        elif name == "hold_key":
+            vin.hold(text or "", float(args.get("duration", 1)))
+        else:
+            raise ToolError(f"{name} is not supported here")
+        time.sleep(0.15)
+        return [("text", "OK")]
+
+    def _open_app(self, name: str) -> list:
+        self.env.status(f"Отварям {name}…")
+        w = desktop.find_window(name)
+        if w:
+            kwin.activate(w["id"])
+            return [("text", f"Already open; brought \"{w['title']}\" to the front.")]
+        app = desktop.find_app(name)
+        if not app:
+            raise ToolError(f"No installed app matches '{name}'.")
+        desktop.launch(app)
+        w = desktop.wait_for_window(app.name, timeout=10) or desktop.wait_for_window(name, 2)
+        if w:
+            kwin.activate(w["id"])
+        return [("text", f"Started {app.name}." + ("" if w else " Its window has not appeared yet."))]

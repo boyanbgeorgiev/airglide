@@ -1,0 +1,157 @@
+"""Backend 2's tools: an MCP server (stdio) that Claude Code starts for each request.
+
+It runs the same actions as the API backend, and reaches the running Airglide
+over D-Bus for the bar (status, confirmation, pointer, the person's app).
+"""
+from __future__ import annotations
+
+import base64
+import json
+import sys
+import threading
+import traceback
+
+from . import desktop, kwin
+from .actions import Cancelled, Env, Executor, ToolError
+
+# Claude Code passes images up to 2000 px on as they are; checked: coordinates come back exact.
+MAX_EDGE = 2000
+
+
+def _obj(props: dict, required: list[str]) -> dict:
+    return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
+
+
+INT = {"type": "integer"}
+TOOLS = [
+    ("screenshot", "Capture the whole desktop (all screens). All x/y coordinates in other tools are pixels in the latest screenshot.", _obj({}, [])),
+    ("zoom", "Look closer: returns a sharper crop of a region of the latest screenshot (corners in screenshot pixels).",
+     _obj({"x0": INT, "y0": INT, "x1": INT, "y1": INT}, ["x0", "y0", "x1", "y1"])),
+    ("click", "Click at a point (screenshot pixels).", _obj({
+        "x": INT, "y": INT, "button": {"type": "string", "enum": ["left", "right", "middle"]},
+        "clicks": {"type": "integer", "minimum": 1, "maximum": 3},
+        "modifiers": {"type": "string", "description": "Keys held during the click, e.g. 'ctrl' or 'ctrl+shift'."}},
+        ["x", "y"])),
+    ("drag", "Press the left button at one point, move to another, release.",
+     _obj({"from_x": INT, "from_y": INT, "to_x": INT, "to_y": INT}, ["from_x", "from_y", "to_x", "to_y"])),
+    ("mouse_move", "Move the pointer without clicking.", _obj({"x": INT, "y": INT}, ["x", "y"])),
+    ("scroll", "Scroll the mouse wheel, optionally over a point.", _obj({
+        "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+        "amount": {"type": "integer", "minimum": 1, "maximum": 30}, "x": INT, "y": INT}, ["direction"])),
+    ("type_text", "Type text into the focused field (pasted through the clipboard, so any language works).",
+     _obj({"text": {"type": "string"}}, ["text"])),
+    ("key", "Press a key or shortcut, xdotool style: 'Return', 'Escape', 'ctrl+t', 'alt+Left', 'super'.",
+     _obj({"combo": {"type": "string"}, "repeat": {"type": "integer", "minimum": 1, "maximum": 50}}, ["combo"])),
+    ("open_app", "Start an installed application by name (e.g. 'Zen', 'kcalc', 'Dolphin', 'Viber', 'калкулатор'); brings it to the front if already open.",
+     _obj({"name": {"type": "string"}}, ["name"])),
+    ("switch_to_app", "Bring an open window to the front by app name or part of its title.",
+     _obj({"name": {"type": "string"}}, ["name"])),
+    ("list_windows", "List open windows (app, title, active, bounds in screenshot pixels), topmost first.", _obj({}, [])),
+    ("point_at", "Show the person where something is: a pointer with a short label at a point (screenshot pixels), without clicking.",
+     _obj({"x": INT, "y": INT, "label": {"type": "string"}}, ["x", "y", "label"])),
+    ("confirm_with_user", "Ask the person to approve a consequential action first (sending, deleting, buying, submitting, closing unsaved work, changing settings). Returns 'approved' or 'declined'.",
+     _obj({"question": {"type": "string"}}, ["question"])),
+    ("wait", "Wait for something to load.", _obj({"seconds": {"type": "number", "maximum": 15}}, ["seconds"])),
+]
+
+
+class _LazyInput:
+    """Creates the virtual keyboard and mouse only when an action needs them."""
+
+    def __init__(self, w, h):
+        self._w, self._h, self._dev = w, h, None
+        self.pos = None
+
+    def __getattr__(self, name):
+        if self._dev is None:
+            from .inputdev import VirtualInput
+            self._dev = VirtualInput(self._w, self._h)
+            try:
+                self._dev.pos = kwin.cursor()
+            except Exception:
+                pass
+        return getattr(self._dev, name)
+
+
+def make_executor() -> Executor:
+    app = kwin.app_proxy()
+    w, h = desktop.desktop_size()
+
+    def status(t):
+        try:
+            app.status(t)
+        except Exception:
+            pass
+
+    env = Env(
+        vin=_LazyInput(w, h), desktop_w=w, desktop_h=h,
+        status=status,
+        confirm=lambda q: bool(app.confirm(q, timeout=600)),
+        point=lambda x, y, label: app.point(x, y, label),
+        focus_target=lambda: json.loads(str(app.focusTarget())),
+        target_info=lambda: json.loads(str(app.targetInfo())),
+    )
+    # Risky keys are confirmed here too; the model is also told to ask first.
+    return Executor(env, confirm_risky=True, max_edge=MAX_EDGE)
+
+
+def call(ex: Executor, name: str, args: dict) -> dict:
+    try:
+        parts = ex.do(name, args)
+    except ToolError as e:
+        return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+    except Cancelled:
+        return {"content": [{"type": "text", "text": "Stopped by the person."}], "isError": True}
+    except Exception as e:
+        traceback.print_exc(file=sys.stderr)
+        return {"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True}
+    content = []
+    for kind, value in parts:
+        if kind == "image":
+            content.append({"type": "image", "data": base64.b64encode(value).decode(), "mimeType": "image/jpeg"})
+        else:
+            content.append({"type": "text", "text": value})
+    return {"content": content, "isError": False}
+
+
+def main() -> None:
+    out_lock = threading.Lock()
+
+    def send(msg):
+        with out_lock:
+            sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    ex = None
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method, mid = msg.get("method"), msg.get("id")
+        if mid is None:
+            continue  # notifications
+        if method == "initialize":
+            version = (msg.get("params") or {}).get("protocolVersion", "2025-06-18")
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": version, "capabilities": {"tools": {}},
+                "serverInfo": {"name": "airglide", "version": "0.2.0"}}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": n, "description": d, "inputSchema": s} for n, d, s in TOOLS]}})
+        elif method == "tools/call":
+            params = msg.get("params") or {}
+            if ex is None:
+                ex = make_executor()
+            send({"jsonrpc": "2.0", "id": mid, "result": call(ex, params.get("name", ""), params.get("arguments") or {})})
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unknown method {method}"}})
+
+
+if __name__ == "__main__":
+    main()

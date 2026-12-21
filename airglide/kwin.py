@@ -250,3 +250,50 @@ def register_shortcuts(shortcuts: dict[str, tuple[str, int]], handler) -> dict[s
                              dbus_interface="org.kde.kglobalaccel.Component",
                              path="/component/" + SHORTCUT_COMPONENT)
     return out
+
+
+# ---------------------------------------------------------------- the app's own D-Bus API
+# Used by the Claude Code tool server (a separate process) to reach the bar:
+# show status, ask the person to confirm, draw the pointer, find the person's app.
+APP_PATH = "/App"
+APP_IFACE = "org.airglide.App"
+app_handlers: dict[str, callable] = {}
+
+
+class _App(dbus.service.Object):
+    @dbus.service.method(APP_IFACE, in_signature="s", out_signature="")
+    def status(self, text):
+        app_handlers["status"](str(text))
+
+    @dbus.service.method(APP_IFACE, in_signature="s", out_signature="b",
+                         async_callbacks=("reply_ok", "reply_err"))
+    def confirm(self, question, reply_ok, reply_err):
+        # Waiting for the person must not block the bus loop (KWin replies arrive on it).
+        def wait():
+            try:
+                reply_ok(bool(app_handlers["confirm"](str(question))))
+            except Exception as e:
+                reply_err(dbus.DBusException(str(e)))
+        threading.Thread(target=wait, daemon=True).start()
+
+    @dbus.service.method(APP_IFACE, in_signature="dds", out_signature="")
+    def point(self, x, y, label):
+        app_handlers["point"](float(x), float(y), str(label))
+
+    @dbus.service.method(APP_IFACE, in_signature="", out_signature="s")
+    def focusTarget(self):
+        return json.dumps(app_handlers["focus_target"]())
+
+    @dbus.service.method(APP_IFACE, in_signature="", out_signature="s")
+    def targetInfo(self):
+        return json.dumps(app_handlers["target_info"]())
+
+
+def export_app() -> None:
+    _App(_bus, APP_PATH)
+
+
+def app_proxy():
+    """Called from the tool server process."""
+    start()
+    return dbus.Interface(_bus.get_object(BUS_NAME, APP_PATH), APP_IFACE)

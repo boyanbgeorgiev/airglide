@@ -294,6 +294,25 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Airglide — настройки")
         self.settings = settings
         form = QFormLayout()
+        from .claude_code import logged_in
+        self.backend = QComboBox()
+        self.backend.addItem("Claude абонамент (през Claude Code)", "subscription")
+        self.backend.addItem("Anthropic API ключ (кредити)", "api")
+        self.backend.setCurrentIndex(max(0, self.backend.findData(settings.effective_backend())))
+        form.addRow("Модел от", self.backend)
+        if not logged_in():
+            form.addRow("", QLabel("Claude Code не е логнат — пусни `claude` в терминал и влез."))
+        self.code_model = QComboBox()
+        self.code_model.setEditable(True)
+        self.code_model.addItem("по подразбиране за плана", "")
+        for m in ("opus", "sonnet", "haiku"):
+            self.code_model.addItem(m, m)
+        i = self.code_model.findData(settings.code_model)
+        if i >= 0:
+            self.code_model.setCurrentIndex(i)
+        else:
+            self.code_model.setEditText(settings.code_model)
+        form.addRow("Модел (абонамент)", self.code_model)
         self.key = QLineEdit()
         self.key.setEchoMode(QLineEdit.Password)
         has = bool(config.get_api_key())
@@ -303,7 +322,7 @@ class SettingsDialog(QDialog):
         self.model.setEditable(True)
         self.model.addItems(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
         self.model.setCurrentText(settings.model)
-        form.addRow("Модел", self.model)
+        form.addRow("Модел (API ключ)", self.model)
         self.effort = QComboBox()
         self.effort.addItems(["low", "medium", "high"])
         self.effort.setCurrentText(settings.effort)
@@ -324,7 +343,8 @@ class SettingsDialog(QDialog):
         self.lang.addItem("English", "en")
         self.lang.setCurrentIndex(max(0, self.lang.findData(settings.voice_language)))
         form.addRow("Език на говора", self.lang)
-        note = QLabel("Ключ: console.anthropic.com → API keys. Пази се в KDE портфейла (KWallet).\n"
+        note = QLabel("Абонаментът ползва лимита ти в claude.ai (общ с Claude Code).\n"
+                      "API ключът ползва кредитите в console.anthropic.com; пази се в KWallet.\n"
                       "Клавиши: Meta+Alt+G — лентата, Meta+Alt+V — говори. Сменят се в\n"
                       "Системни настройки → Клавишни комбинации → Airglide.")
         note.setStyleSheet("color:gray")
@@ -338,6 +358,10 @@ class SettingsDialog(QDialog):
 
     def apply(self) -> str | None:
         s = self.settings
+        s.backend = self.backend.currentData()
+        cm = self.code_model.currentData()
+        s.code_model = cm if cm is not None and self.code_model.currentText() == self.code_model.itemText(
+            self.code_model.currentIndex()) else self.code_model.currentText().strip()
         s.model = self.model.currentText().strip() or s.model
         s.effort = self.effort.currentText()
         s.speak_replies = self.speak.isChecked()
@@ -364,6 +388,7 @@ class Airglide(QObject):
         self.listener = Listener(self.settings.whisper_model, self.settings.voice_language)
         self.target: dict | None = None
         self.agent = None
+        self.code_agent = None
         self.worker: threading.Thread | None = None
         self.cancel = threading.Event()
         self._answer: list = []
@@ -419,6 +444,9 @@ class Airglide(QObject):
         kwin.on_command("talk", lambda: b.command.emit("talk"))
         kwin.on_command("show", lambda: b.command.emit("show"))
         kwin.on_command("quit", lambda: b.command.emit("quit"))
+        kwin.app_handlers.update(status=b.status.emit, confirm=self._confirm, point=b.point.emit,
+                                 focus_target=self._focus_target, target_info=lambda: self.target)
+        kwin.export_app()
         self.shortcuts_ok = _safe(kwin.register_shortcuts, SHORTCUTS, lambda a: b.shortcut.emit(a)) or {}
 
         # Load the speech model in the background so the first "talk" is quick.
@@ -538,6 +566,8 @@ class Airglide(QObject):
         self.speaker.stop()
         if self.agent:
             self.agent.cancel.set()
+        if self.code_agent:
+            self.code_agent.stop()
         if self.bar.question_box.isVisible():
             self._on_answered(False)
 
@@ -577,15 +607,22 @@ class Airglide(QObject):
         plan = commands.parse(text, self._can_open)
         if plan is not None:
             return self._run_plan(plan, commands.is_bg(text))
+        if self.settings.effective_backend() == "subscription":
+            from .claude_code import CodeAgent
+            if self.code_agent is None:
+                self.code_agent = CodeAgent(self.settings, lambda: self.target)
+            self.code_agent.settings = self.settings
+            return self.code_agent.run(text, self.bridge.status.emit)
         key = config.get_api_key()
         if not key:
             loose = commands.parse(text)
             if loose and loose.steps and loose.steps[0].do in ("open", "switch"):
                 return f"Не намерих „{loose.steps[0].arg}“."
-            return ("За това ми трябва модел. Добави Anthropic API ключ от ⋯ → Настройки. "
+            return ("За това ми трябва модел. Избери абонамент или добави API ключ от ⋯ → Настройки. "
                     "Без модел мога: „отвори …“, „нов таб“, „превърти надолу“, сметки и др.")
-        if self.agent is None or self.agent.client.api_key != key:
-            from .agent import Agent, Env
+        if self.agent is None or self.agent.api_key != key:
+            from .agent import Agent
+            from .actions import Env
             env = Env(vin=self.vin, desktop_w=self.desktop_w, desktop_h=self.desktop_h,
                       status=self.bridge.status.emit, confirm=self._confirm,
                       point=self.bridge.point.emit, focus_target=self._focus_target,
@@ -597,6 +634,8 @@ class Airglide(QObject):
     def new_conversation(self):
         if self.agent:
             self.agent.reset()
+        if self.code_agent:
+            self.code_agent.reset()
         self.bar.set_reply("Започваме начисто.", "#aab3d6")
         self.show_bar()
 
@@ -723,6 +762,7 @@ class Airglide(QObject):
                 self.listener = Listener(self.settings.whisper_model, self.settings.voice_language)
                 threading.Thread(target=lambda: _safe(self.listener.load), daemon=True).start()
             self.agent = None
+            self.code_agent = None
             if where:
                 self.tray.showMessage("Airglide", "Ключът е запазен " + ("в KWallet." if where == "keyring"
                                                                         else "във файл (без KWallet)."))
@@ -742,7 +782,12 @@ class Airglide(QObject):
         row(bool(self.shortcuts_ok.get("talk")), "Клавиш Meta+Alt+V")
         row(self.listener._model is not None, f"Разпознаване на говор (whisper {self.listener.model_size})"
             + ("" if self.listener._model is not None else " — още се зарежда"))
-        row(bool(config.get_api_key()), "Anthropic API ключ" + ("" if config.get_api_key() else " — добави го в Настройки"))
+        from .claude_code import logged_in
+        backend = self.settings.effective_backend()
+        if backend == "subscription":
+            row(logged_in(), "Модел: Claude абонамент през Claude Code" + ("" if logged_in() else " — пусни `claude` и влез"))
+        else:
+            row(bool(config.get_api_key()), "Модел: Anthropic API ключ" + ("" if config.get_api_key() else " — добави го в Настройки"))
         QMessageBox.information(None, "Airglide — проверка", "\n".join(lines))
 
     def quit(self):

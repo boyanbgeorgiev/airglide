@@ -72,7 +72,7 @@ def desktop_size() -> tuple[int, int]:
     return int(w), int(h)
 
 
-def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS) -> Shot:
+def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max_edge: int = MAX_EDGE) -> Shot:
     fd, path = tempfile.mkstemp(prefix="airglide-shot-", suffix=".png")
     os.close(fd)
     try:
@@ -87,7 +87,7 @@ def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS) -> 
             pass
     img = img.convert("RGB")
     # spectacle captures in physical pixels; the input device works in logical ones.
-    w, h = resized_size(img.width, img.height, MAX_EDGE, max_tokens)
+    w, h = resized_size(img.width, img.height, max_edge, max_tokens)
     if (w, h) != img.size:
         img = img.resize((w, h), Image.LANCZOS)
     buf = io.BytesIO()
