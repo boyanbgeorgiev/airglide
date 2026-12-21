@@ -1,12 +1,15 @@
-"""Listening (microphone + faster-whisper, on this computer) and speaking (espeak-ng).
+"""Listening (microphone + Whisper) and speaking (espeak-ng).
 
 Dictation runs until the person stops it. While they talk, every phrase that
-ends in a short pause is transcribed in the background, so the text appears as
-they go and only the last phrase is left to do when they stop.
+ends in a short pause is transcribed on this computer in the background, so
+the text appears as they go. When a cloud transcriber is set (Groq), the
+spoken parts are sent to it once at the end for the accurate final text; the
+local text is the fallback when it can't be reached.
 """
 from __future__ import annotations
 
 import array
+import io
 import math
 import os
 import queue
@@ -15,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+import wave
 
 RATE = 16000
 CHUNK = 1600            # 0.1 s of 16-bit mono
@@ -27,10 +31,53 @@ HALLUCINATIONS = re.compile(
     r"(?i)\W*(thank you|thanks for watching|субтитри.*|абонирайте се.*|благодаря за гледането.*)?\W*")
 
 
+def _wav(pcm: bytes) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(RATE)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+class GroqTranscriber:
+    """Whisper large-v3 on Groq: about a second for a phrase, far better Bulgarian."""
+    URL = "https://api.groq.com/openai/v1/audio/transcriptions"
+
+    def __init__(self, api_key: str, model: str = "whisper-large-v3", language: str = ""):
+        import httpx
+        self.model = model
+        self.language = language
+        self._http = httpx.Client(timeout=httpx.Timeout(30.0, connect=5.0),
+                                  headers={"Authorization": f"Bearer {api_key}"})
+
+    def warm(self) -> None:
+        """Open the connection ahead of time so the first dictation doesn't pay for it."""
+        try:
+            self._http.get("https://api.groq.com/openai/v1/models", timeout=5.0)
+        except Exception:
+            pass
+
+    def __call__(self, pcm: bytes) -> str:
+        data = {"model": self.model, "temperature": "0", "response_format": "json"}
+        if self.language:
+            data["language"] = self.language
+        r = self._http.post(self.URL, data=data, files={"file": ("speech.wav", _wav(pcm), "audio/wav")})
+        if r.status_code == 401:
+            raise RuntimeError("Groq ключът не е валиден")
+        if r.status_code == 429:
+            raise RuntimeError("Groq лимитът е изчерпан за момента")
+        r.raise_for_status()
+        return (r.json().get("text") or "").strip()
+
+
 class Listener:
-    def __init__(self, model_size: str = "small", language: str = ""):
+    def __init__(self, model_size: str = "small", language: str = "", cloud=None):
         self.model_size = model_size
         self.language = language or None
+        self.cloud = cloud          # callable(pcm) -> text, or None for local only
+        self.cloud_error = ""       # why the last cloud attempt failed, if it did
         self._model = None
         self._model_lock = threading.Lock()
         self._stop = threading.Event()
@@ -72,18 +119,20 @@ class Listener:
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         texts: list[str] = []
+        spoken: list[bytes] = []    # the phrases with speech in them, for the cloud pass
         jobs: queue.Queue = queue.Queue()
+        finished = threading.Event()
 
         def worker():
             while True:
                 pcm = jobs.get()
-                if pcm is None:
+                if pcm is None or finished.is_set():
                     return
                 try:
                     t = self._transcribe(pcm, " ".join(texts))
                 except Exception:
                     t = ""
-                if t:
+                if t and not finished.is_set():
                     texts.append(t)
                     if on_partial:
                         on_partial(" ".join(texts))
@@ -125,6 +174,7 @@ class Listener:
                 length = len(phrase) / BYTES_PER_SEC
                 paused = quiet_since is not None and now - quiet_since >= PHRASE_PAUSE
                 if heard_in_phrase and length >= MIN_PHRASE and (paused or length >= MAX_PHRASE):
+                    spoken.append(bytes(phrase))
                     jobs.put(bytes(phrase))
                     phrase = bytearray()
                     heard_in_phrase = False
@@ -137,11 +187,22 @@ class Listener:
             except subprocess.TimeoutExpired:
                 proc.kill()
         if self._discard:
+            finished.set()
             jobs.put(None)
             return ""
         if heard_in_phrase:
+            spoken.append(bytes(phrase))
             jobs.put(bytes(phrase))
         jobs.put(None)
+        self.cloud_error = ""
+        if self.cloud and spoken:
+            gap = bytes(int(0.3 * BYTES_PER_SEC))
+            try:
+                text = self.cloud(gap.join(spoken))
+                finished.set()   # the local preview is no longer needed
+                return "" if HALLUCINATIONS.fullmatch(text) else text
+            except Exception as e:
+                self.cloud_error = str(e) or type(e).__name__
         th.join()
         return " ".join(texts).strip()
 

@@ -25,6 +25,14 @@
 
 Клавишите се сменят от *Системни настройки → Клавишни комбинации → Airglide*.
 
+### Разпознаване на говор
+
+Докато говориш, текстът се показва от локалния Whisper (`small`), за да виждаш, че те чува.
+Когато спреш, записът (само частите с говор) отива към **Groq** (`whisper-large-v3`) и оттам
+идва точният текст за под секунда. Ключ: безплатен от [console.groq.com/keys](https://console.groq.com/keys),
+слага се в *Настройки → Groq API ключ* и се пази в KWallet. Без ключ, без интернет или с
+„само на този компютър“ се ползва локалният текст.
+
 ### Без модел (на лаптопа, безплатно)
 
 - „отвори калкулатора“, „отвори zen и viber“, „превключи на вайбър“
@@ -65,6 +73,6 @@ Claude вижда екрана (снимка при нужда), кликва, �
 | действия на Claude | `airglide/actions.py` | общи за двата източника: снимка, клик, писане, клавиши, приложения, показалец, потвърждение |
 | Claude през API ключ | `airglide/agent.py` | Messages API, computer toolset + собствени инструменти |
 | Claude през абонамента | `airglide/claude_code.py`, `airglide/mcp_server.py` | `claude -p` + MCP сървър, който говори с лентата през D-Bus |
-| говор | `airglide/speech.py` | `pw-record` + faster-whisper (локално), `espeak-ng` за гласа |
+| говор | `airglide/speech.py` | `pw-record` + faster-whisper (локално, на живо) + Groq Whisper (крайният текст), `espeak-ng` за гласа |
 
 Тестове: `python3 -m unittest discover -s tests -t .`

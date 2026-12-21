@@ -12,6 +12,7 @@ SETTINGS_FILE = CONFIG_DIR / "settings.json"
 KEY_FILE = CONFIG_DIR / "api_key"  # only used when no keyring works; mode 0600
 KEYRING_SERVICE = "airglide"
 KEYRING_USER = "anthropic-api-key"
+GROQ_USER = "groq-api-key"
 
 
 @dataclass
@@ -21,7 +22,9 @@ class Settings:
     model: str = "claude-opus-5-5"   # model for the API-key backend
     effort: str = "low"              # low is quick enough to feel like an assistant
     speak_replies: bool = False
-    whisper_model: str = "small"     # tiny, base, small, medium
+    whisper_model: str = "small"     # local model: tiny, base, small, medium (live preview / offline)
+    speech_service: str = "groq"     # "groq" = accurate final text from Groq; "local" = only on this computer
+    groq_model: str = "whisper-large-v3"
     voice_language: str = "bg"       # Bulgarian also keeps English words in Latin; "" = detect
     max_steps: int = 30              # model turns per request
     confirm_risky: bool = True       # ask before closing, deleting, sending
@@ -49,38 +52,52 @@ class Settings:
         tmp.replace(SETTINGS_FILE)
 
 
-def get_api_key() -> str | None:
-    env = os.environ.get("ANTHROPIC_API_KEY")
-    if env:
-        return env
+def _get_secret(user: str, env: str, path: Path) -> str | None:
+    if os.environ.get(env):
+        return os.environ[env]
     try:
         import keyring
-        value = keyring.get_password(KEYRING_SERVICE, KEYRING_USER)
+        value = keyring.get_password(KEYRING_SERVICE, user)
         if value:
             return value
     except Exception:
         pass
     try:
-        value = KEY_FILE.read_text().strip()
-        return value or None
+        return path.read_text().strip() or None
     except OSError:
         return None
 
 
-def set_api_key(value: str) -> str:
-    """Store the key. Returns where it went ('keyring' or 'file')."""
+def _set_secret(user: str, path: Path, value: str) -> str:
+    """Store a secret. Returns where it went ('keyring' or 'file')."""
     value = value.strip()
     try:
         import keyring
-        keyring.set_password(KEYRING_SERVICE, KEYRING_USER, value)
-        if keyring.get_password(KEYRING_SERVICE, KEYRING_USER) == value:
-            if KEY_FILE.exists():
-                KEY_FILE.unlink()
+        keyring.set_password(KEYRING_SERVICE, user, value)
+        if keyring.get_password(KEYRING_SERVICE, user) == value:
+            if path.exists():
+                path.unlink()
             return "keyring"
     except Exception:
         pass
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    fd = os.open(KEY_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(value)
     return "file"
+
+
+def get_api_key() -> str | None:
+    return _get_secret(KEYRING_USER, "ANTHROPIC_API_KEY", KEY_FILE)
+
+
+def set_api_key(value: str) -> str:
+    return _set_secret(KEYRING_USER, KEY_FILE, value)
+
+
+def get_groq_key() -> str | None:
+    return _get_secret(GROQ_USER, "GROQ_API_KEY", CONFIG_DIR / "groq_key")
+
+
+def set_groq_key(value: str) -> str:
+    return _set_secret(GROQ_USER, CONFIG_DIR / "groq_key", value)

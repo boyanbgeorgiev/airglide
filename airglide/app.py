@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from . import commands, config, desktop, kwin
 from .inputdev import VirtualInput
-from .speech import Listener, Speaker
+from .speech import GroqTranscriber, Listener, Speaker
 
 BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
@@ -334,10 +334,19 @@ class SettingsDialog(QDialog):
         self.confirm = QCheckBox("Питай преди затваряне, изтриване, изпращане")
         self.confirm.setChecked(settings.confirm_risky)
         form.addRow("", self.confirm)
+        self.stt = QComboBox()
+        self.stt.addItem("Groq (точно, гласът се праща към Groq)", "groq")
+        self.stt.addItem("само на този компютър", "local")
+        self.stt.setCurrentIndex(max(0, self.stt.findData(settings.speech_service)))
+        form.addRow("Разпознаване на говор", self.stt)
+        self.groq_key = QLineEdit()
+        self.groq_key.setEchoMode(QLineEdit.Password)
+        self.groq_key.setPlaceholderText("запазен е" if config.get_groq_key() else "gsk_… (console.groq.com/keys)")
+        form.addRow("Groq API ключ", self.groq_key)
         self.whisper = QComboBox()
         self.whisper.addItems(["tiny", "base", "small", "medium"])
         self.whisper.setCurrentText(settings.whisper_model)
-        form.addRow("Разпознаване на говор", self.whisper)
+        form.addRow("Локален модел (живо / офлайн)", self.whisper)
         self.lang = QComboBox()
         self.lang.addItem("автоматично", "")
         self.lang.addItem("български", "bg")
@@ -368,8 +377,11 @@ class SettingsDialog(QDialog):
         s.speak_replies = self.speak.isChecked()
         s.confirm_risky = self.confirm.isChecked()
         s.whisper_model = self.whisper.currentText()
+        s.speech_service = self.stt.currentData()
         s.voice_language = self.lang.currentData()
         s.save()
+        if self.groq_key.text().strip():
+            config.set_groq_key(self.groq_key.text())
         if self.key.text().strip():
             return config.set_api_key(self.key.text())
         return None
@@ -386,7 +398,8 @@ class Airglide(QObject):
         self.bar = Bar()
         self.pointer = Pointer()
         self.speaker = Speaker()
-        self.listener = Listener(self.settings.whisper_model, self.settings.voice_language)
+        self.listener = self._make_listener()
+        self._cloud_warned = ""
         self.target: dict | None = None
         self.agent = None
         self.code_agent = None
@@ -452,8 +465,24 @@ class Airglide(QObject):
         self.shortcuts_ok = _safe(kwin.register_shortcuts, SHORTCUTS, lambda a: b.shortcut.emit(a)) or {}
 
         # Load the speech model in the background so the first "talk" is quick.
-        threading.Thread(target=lambda: _safe(self.listener.load), daemon=True).start()
+        self._load_listener()
         self._warm_model()
+
+    def _make_listener(self) -> Listener:
+        s = self.settings
+        cloud = None
+        key = config.get_groq_key() if s.speech_service == "groq" else None
+        if key:
+            cloud = GroqTranscriber(key, s.groq_model, s.voice_language)
+        return Listener(s.whisper_model, s.voice_language, cloud=cloud)
+
+    def _load_listener(self):
+        listener = self.listener
+        def load():
+            if listener.cloud:
+                listener.cloud.warm()
+            _safe(listener.load)
+        threading.Thread(target=load, daemon=True).start()
 
     # ----------------------------------------------------------- showing
     def eventFilter(self, obj, ev):
@@ -547,6 +576,10 @@ class Airglide(QObject):
         if not self.bar.listening and not text:
             return  # cancelled with Esc / ■
         self.bar.set_listening(False)
+        err = self.listener.cloud_error
+        if err and err != self._cloud_warned:
+            self._cloud_warned = err
+            self.tray.showMessage("Airglide", f"Groq не отговори ({err}) — ползвам локалното разпознаване.")
         if not text:
             self.bar.set_reply("Не чух нищо.", "#aab3d6")
             self.autohide.start(6000)
@@ -778,10 +811,12 @@ class Airglide(QObject):
         d = SettingsDialog(self.settings)
         if d.exec():
             where = d.apply()
-            old = (self.listener.model_size, self.listener.language)
-            if old != (self.settings.whisper_model, self.settings.voice_language or None):
-                self.listener = Listener(self.settings.whisper_model, self.settings.voice_language)
-                threading.Thread(target=lambda: _safe(self.listener.load), daemon=True).start()
+            old = self.listener
+            self.listener = self._make_listener()
+            if (old.model_size, old.language) == (self.listener.model_size, self.listener.language):
+                self.listener._model = old._model   # same local model: keep it loaded
+            self._cloud_warned = ""
+            self._load_listener()
             self.agent = None
             if self.code_agent:
                 self.code_agent.close()
@@ -804,8 +839,11 @@ class Airglide(QObject):
             row(False, f"Снимки на екрана: {e}")
         row(bool(self.shortcuts_ok.get("toggle")), "Клавиш Meta+Alt+G")
         row(bool(self.shortcuts_ok.get("talk")), "Клавиш Meta+Alt+V")
-        row(self.listener._model is not None, f"Разпознаване на говор (whisper {self.listener.model_size})"
+        row(self.listener._model is not None, f"Локално разпознаване (whisper {self.listener.model_size})"
             + ("" if self.listener._model is not None else " — още се зарежда"))
+        if self.settings.speech_service == "groq":
+            row(self.listener.cloud is not None, "Точно разпознаване: Groq " + self.settings.groq_model
+                + ("" if self.listener.cloud else " — добави Groq ключ в Настройки"))
         from .claude_code import logged_in
         backend = self.settings.effective_backend()
         if backend == "subscription":
