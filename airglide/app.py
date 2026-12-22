@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -14,9 +15,9 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QSystemTrayIcon,
-                               QToolButton, QVBoxLayout, QWidget)
+                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
+                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+                               QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
 from . import commands, config, context, desktop, history, kwin
 from .inputdev import VirtualInput
@@ -26,6 +27,7 @@ BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
 BAR_WIDTH = 540
 BAR_TOP = 60          # default distance from the top of the screen: below the title bars
+TEXT_MAX_H = 300      # the text area grows up to this, then scrolls
 QT_META, QT_ALT, QT_SPACE = 0x10000000, 0x08000000, 0x20
 # action -> (name, keys, earlier default keys that get moved to the new ones)
 SHORTCUTS = {"toggle": ("Show or hide Airglide", [QT_META | QT_ALT | ord("G")], []),
@@ -100,11 +102,27 @@ class Bar(QWidget):
         self.listening = False
         self.busy = False
 
+        # The text (what they said, what is happening, the answer) wraps inside a scroll area:
+        # the bar grows with it up to TEXT_MAX_H, then it scrolls.
         self.reply = QLabel()
         self.reply.setWordWrap(True)
+        self.reply.setTextFormat(Qt.RichText)
+        self.reply.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.reply.setToolTip("Влачи, за да преместиш лентата")
-        self.reply.setStyleSheet("color:#eef1ff; font-size:13px; padding:1px 4px;")
-        self.reply.hide()
+        self.reply.setStyleSheet("background:transparent; padding:1px 4px;")
+        self.scroll = QScrollArea()
+        self.scroll.setWidget(self.reply)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setStyleSheet(
+            "QScrollArea, QScrollArea > QWidget > QWidget {background:transparent}"
+            "QScrollBar:vertical{background:transparent;width:6px;margin:0}"
+            "QScrollBar::handle:vertical{background:rgba(255,255,255,70);border-radius:3px;min-height:24px}"
+            "QScrollBar::add-line, QScrollBar::sub-line{height:0}"
+            "QScrollBar::add-page, QScrollBar::sub-page{background:transparent}")
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.hide()
 
         self.question = QLabel()
         self.question.setWordWrap(True)
@@ -158,7 +176,7 @@ class Bar(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 7, 12, 7)
         lay.setSpacing(4)
-        lay.addWidget(self.reply)
+        lay.addWidget(self.scroll)
         lay.addWidget(self.question_box)
         lay.addLayout(row)
         self.setFont(QFont("Noto Sans", 11))
@@ -186,10 +204,36 @@ class Bar(QWidget):
         super().keyPressEvent(e)
 
     def set_reply(self, text: str, color: str = "#eef1ff"):
-        self.reply.setStyleSheet(f"color:{color}; font-size:13px; padding:1px 4px;")
-        self.reply.setText(text)
-        self.reply.setVisible(bool(text))
-        self.adjustSize()
+        self.set_lines([(text, color)] if text else [], follow_end=False)
+
+    def set_lines(self, lines: list[tuple[str, str]], follow_end: bool = True):
+        """Show separate lines (text, colour), each wrapped on its own; '' hides the text area."""
+        html = "".join(
+            f'<div style="color:{color}; font-size:13px; margin-bottom:3px">{_wrappable(text)}</div>'
+            for text, color in lines if text)
+        self.reply.setText(html)
+        self.scroll.setVisible(bool(html))
+        self.fit()
+        bar = self.scroll.verticalScrollBar()
+        # Live text grows at the end: keep the end in view. A new answer starts at the top.
+        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum() if follow_end else 0))
+
+    def fit(self):
+        """Size the bar to its contents for its fixed width, so nothing is squeezed together.
+
+        Wayland windows don't size themselves well from sizeHint with wrapped text, and KWin
+        places the bar at exactly this height, so it is computed here and fixed.
+        """
+        lay = self.layout()
+        m = lay.contentsMargins()
+        inner = BAR_WIDTH - m.left() - m.right()
+        if self.scroll.isVisibleTo(self):
+            need = self.reply.heightForWidth(inner - 8)   # 8: room for the scroll bar
+            self.scroll.setFixedHeight(max(18, min(need + 2, TEXT_MAX_H)))
+        lay.invalidate()
+        lay.activate()
+        h = lay.totalHeightForWidth(BAR_WIDTH) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
+        self.setFixedHeight(max(h, lay.totalMinimumSize().height()))
 
     def set_busy(self, busy: bool):
         self.busy = busy
@@ -208,12 +252,12 @@ class Bar(QWidget):
     def ask(self, question: str):
         self.question.setText(question)
         self.question_box.show()
-        self.adjustSize()
+        self.fit()
         self.yes.setFocus()
 
     def clear_question(self):
         self.question_box.hide()
-        self.adjustSize()
+        self.fit()
 
     def paintEvent(self, _):
         p = QPainter(self)
@@ -237,6 +281,17 @@ class Bar(QWidget):
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(g))
             p.drawRect(QRectF(x, r.bottom() - 4, 100, 3))
+
+
+def _wrappable(text: str) -> str:
+    """HTML-escaped, with break chances inside very long words (links, paths) so they wrap too."""
+    import html as _html
+    out = []
+    for word in re.split(r"(\s+)", text):
+        if len(word) > 32 and not word.isspace():
+            word = "\u200b".join(word[i:i + 24] for i in range(0, len(word), 24))
+        out.append(word)
+    return _html.escape("".join(out)).replace("\n", "<br>")
 
 
 # --------------------------------------------------------------------------- pointer
@@ -747,7 +802,7 @@ class Airglide(QObject):
 
     def _place(self, activate: bool):
         """Top centre of the screen with their window (or where they dragged it to)."""
-        h = self.bar.sizeHint().height()
+        h = self.bar.height()
         ref = self.target["id"] if self.target else None
         pos = self.settings.extra.get("bar_pos") or {}
         dx, dy = int(pos.get("x", 0)), int(pos.get("y", BAR_TOP))
@@ -804,14 +859,14 @@ class Airglide(QObject):
         if self.bar.isVisible():
             return
         self._set_passive(True)
-        self.bar.adjustSize()
+        self.bar.fit()
         self.bar.show()
         self._place(activate=False)
 
     def show_bar(self):
         self._remember_target()
         self._set_passive(False)
-        self.bar.adjustSize()
+        self.bar.fit()
         self.bar.show()
         self.bar.raise_()
         self.bar.activateWindow()
@@ -890,22 +945,23 @@ class Airglide(QObject):
         self.bar.level = v
 
     def _show_live(self):
+        """What they said (pink), what is happening (grey), the queue: separate wrapped lines."""
         heard = " ".join(self.heard)
-        if len(heard) > 160:
-            heard = "…" + heard[-160:]
+        if len(heard) > 800:
+            heard = "…" + heard[-800:]
+        lines = []
         if heard:
-            lines = ["„" + heard + "“"]
+            lines.append(("„" + heard + "“", "#ffd0d6" if self.bar.listening else "#c9cde0"))
         elif self.bar.listening:
-            lines = [f"Слушам… {TALK_KEY} или ● спира микрофона" if not self.settings.silence_stop
-                     else f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)"]
-        else:
-            lines = []
+            lines.append((f"Слушам… {TALK_KEY} или ● спира микрофона" if not self.settings.silence_stop
+                          else f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)", "#ff9aa6"))
         if self.live_status:
-            lines.append("→ " + self.live_status[:150])
+            lines.append(("→ " + self.live_status[:600], "#eef1ff" if not self.live_status.endswith("…")
+                          else "#9aa3c7"))
         queued = len({e["id"] for e in self.pending if e["id"] != self.cur_id})
         if queued:
-            lines.append(f"на опашка: {queued}")
-        self.bar.set_reply("\n".join(lines), "#ffd0d6" if self.bar.listening else "#aab3d6")
+            lines.append((f"на опашка: {queued}", "#ffd88a"))
+        self.bar.set_lines(lines, follow_end=True)
 
     def _on_status(self, text: str):
         if text.strip().strip(".…").upper() == WAITING:
