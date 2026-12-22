@@ -713,6 +713,8 @@ class Airglide(QObject):
         self.local_done: dict[int, list[str]] = {}   # what ran without the model, per request
         self.req_log: dict[int, dict] = {}            # for the history
         self.heard: list[str] = []         # phrases of the current dictation
+        self._phrase_count = 0             # phrases heard so far (all dictations), for send checks
+        self._last_phrase_at = 0.0
         self.live_status = ""
         self.voice = False                 # the latest request came by voice
         self.replies: dict[int, str] = {}  # answers not shown yet, per request
@@ -777,7 +779,8 @@ class Airglide(QObject):
         kwin.on_command("show", lambda: b.command.emit("show"))
         kwin.on_command("quit", lambda: b.command.emit("quit"))
         kwin.app_handlers.update(status=b.status.emit, confirm=self._confirm, point=b.point.emit,
-                                 focus_target=self._focus_target, target_info=lambda: self.target)
+                                 focus_target=self._focus_target, target_info=lambda: self.target,
+                                 dictation=self._dictation_state)
         kwin.export_app()
         self.shortcuts_ok = _safe(kwin.register_shortcuts, SHORTCUTS, lambda a: b.shortcut.emit(a)) or {}
         # Always know the window they (or the assistant) last worked in: keys go there, never
@@ -1027,6 +1030,8 @@ class Airglide(QObject):
             self.autohide.start(2000)
             return
         self.heard.append(text)
+        self._phrase_count += 1
+        self._last_phrase_at = time.time()
         if self.settings.voice_stream:
             self._dispatch(self.rec_id, "voice", text)
         self._show_live()
@@ -1294,7 +1299,7 @@ class Airglide(QObject):
             env = Env(vin=self.vin, desktop_w=self.desktop_w, desktop_h=self.desktop_h,
                       status=self.bridge.status.emit, confirm=self._confirm,
                       point=self.bridge.point.emit, focus_target=self._focus_target,
-                      target_info=lambda: self.target)
+                      target_info=lambda: self.target, dictation=self._dictation_state)
             self.agent = Agent(self.settings, key, env)
         self.agent.settings = self.settings
         return self.agent.run(text)
@@ -1338,6 +1343,23 @@ class Airglide(QObject):
         self.bar.clear_question()
         self._answer = [ok]
         self._answered.set()
+
+    def _dictation_state(self) -> dict | None:
+        """For sends: is the request being worked on still being dictated? (any thread)"""
+        d = self.cur_id
+        if d is None:
+            return None
+        listener = self.listener
+        active = bool(self.bar.listening and self.rec_id is not None and self.rec_id == d)
+        ca = self.code_agent
+        unread = bool(ca is not None and ca.in_turn and ca.taken < ca.sent) or \
+            any(e["id"] == d for e in list(self.pending))
+        if not active and not unread:
+            return None
+        last = max(getattr(listener, "last_voice", 0.0), self._last_phrase_at)
+        return {"active": active, "phrases": self._phrase_count, "quiet": time.time() - last,
+                "recognising": bool(active and getattr(listener, "recognising", False)),
+                "unread": unread, "pause": float(self.settings.send_pause or 6.0)}
 
     def _focus_target(self) -> dict | None:
         """Make sure keys go to the person's app, not to this bar."""

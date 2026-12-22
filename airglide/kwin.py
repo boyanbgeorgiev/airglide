@@ -353,6 +353,10 @@ class _App(dbus.service.Object):
         return json.dumps(app_handlers["focus_target"]())
 
     @dbus.service.method(APP_IFACE, in_signature="", out_signature="s")
+    def dictationState(self):
+        return json.dumps(app_handlers["dictation"]())
+
+    @dbus.service.method(APP_IFACE, in_signature="", out_signature="s")
     def targetInfo(self):
         return json.dumps(app_handlers["target_info"]())
 

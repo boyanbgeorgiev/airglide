@@ -128,6 +128,9 @@ class Listener:
         self.corrections: dict[str, str] = {}   # Whisper's usual mistakes for their voice -> fixes
         self.voice_check = None     # voice.VoiceCheck: skip phrases that aren't their voice
         self.save_to = None         # path for the last dictation's audio (spoken parts only)
+        self.last_voice = 0.0       # when speech was last heard (time.time())
+        self.mid_phrase = False     # speech recorded but not yet cut into a phrase
+        self._put = self._done = 0  # phrases cut / phrases recognised (or skipped)
         self._model = None
         self._model_lock = threading.Lock()
         self._stop = threading.Event()
@@ -184,6 +187,11 @@ class Listener:
             text = apply(text, self.corrections)
         return text
 
+    @property
+    def recognising(self) -> bool:
+        """Speech that has not yet come out as text (being spoken, cut or transcribed)."""
+        return self.mid_phrase or self._put > self._done
+
     def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
                max_seconds: float = 3600.0, on_rejected=None) -> str:
         """Record until stop() or silence_stop seconds of quiet after speech (0 = only stop()).
@@ -194,6 +202,7 @@ class Listener:
         self._stop.clear()
         self._discard = False
         self.cloud_error = ""
+        self.last_voice, self.mid_phrase, self._put, self._done = time.time(), False, 0, 0
         cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
         if not shutil.which("pw-record"):
             cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
@@ -221,9 +230,11 @@ class Listener:
                 pcm = jobs.get()
                 if pcm is None:
                     return
+                got = 1
                 spoken.append(pcm)
                 batch = [pcm] if keep(pcm) else []
                 if not batch:
+                    self._done += got
                     continue
                 if self.cloud:
                     # Keep under Groq's request rate: phrases that come meanwhile go together.
@@ -235,6 +246,7 @@ class Listener:
                         if nxt is None:
                             done = True
                             break
+                        got += 1
                         spoken.append(nxt)
                         if keep(nxt):
                             batch.append(nxt)
@@ -248,6 +260,7 @@ class Listener:
                     if nxt is None:
                         done = True
                     else:
+                        got += 1
                         spoken.append(nxt)
                         if keep(nxt):
                             batch.append(nxt)
@@ -259,6 +272,7 @@ class Listener:
                     texts.append(t)
                     if on_phrase:
                         on_phrase(t)
+                self._done += got
 
         th = threading.Thread(target=worker, daemon=True)
         th.start()
@@ -299,17 +313,19 @@ class Listener:
                 if loud:
                     heard_any = heard_in_phrase = True
                     quiet_since = None
-                    last_loud = now
+                    last_loud = self.last_voice = now
                 elif quiet_since is None:
                     quiet_since = now
                 length = len(phrase) / BYTES_PER_SEC
                 paused = quiet_since is not None and now - quiet_since >= PHRASE_PAUSE
                 if heard_in_phrase and length >= MIN_PHRASE and (paused or length >= MAX_PHRASE):
+                    self._put += 1
                     jobs.put(bytes(phrase))
                     phrase = bytearray()
                     heard_in_phrase = False
                 elif not heard_in_phrase and length > 3.0:
                     phrase = phrase[-int(0.5 * BYTES_PER_SEC):]  # keep a little lead-in only
+                self.mid_phrase = heard_in_phrase
                 if silence_stop and heard_any and now - last_loud >= silence_stop:
                     break   # they are done
                 if silence_stop and not heard_any and now - started >= max(NOTHING_HEARD, silence_stop):
@@ -324,7 +340,9 @@ class Listener:
             jobs.put(None)
             return ""
         if heard_in_phrase:
+            self._put += 1
             jobs.put(bytes(phrase))
+        self.mid_phrase = False
         jobs.put(None)
         th.join()
         if self.save_to and spoken:

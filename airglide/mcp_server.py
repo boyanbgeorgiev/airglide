@@ -49,6 +49,7 @@ TOOLS = [
      _obj({"name": {"type": "string"}}, ["name"])),
     ("switch_to_app", "Bring an open window to the front by app name or part of its title.",
      _obj({"name": {"type": "string"}}, ["name"])),
+    ("wait_until_done_speaking", "While the person is dictating a message to be sent (email, chat, post, form), call this right before the final send click. It returns once they have finished (microphone off, or a clear pause); it fails if they said more meanwhile, and then you complete the text first. t3_start_task, t3_send and Enter after typing wait by themselves.", _obj({}, [])),
     ("list_windows", "List open windows (app, title, active, bounds in screenshot pixels), topmost first.", _obj({}, [])),
     ("point_at", "Show the person where something is: a pointer with a short label at a point (screenshot pixels), without clicking.",
      _obj({"x": INT, "y": INT, "label": {"type": "string"}}, ["x", "y", "label"])),
@@ -111,6 +112,7 @@ def make_executor() -> Executor:
         point=lambda x, y, label: ask(lambda a: a.point(x, y, label), None),
         focus_target=focus_target,
         target_info=lambda: ask(lambda a: json.loads(str(a.targetInfo())), None),
+        dictation=lambda: ask(lambda a: json.loads(str(a.dictationState())), None),
     )
     # With confirmations on, risky keys are confirmed here too (the model is also told to ask
     # first); with them off, everything is approved without asking.

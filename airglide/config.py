@@ -29,6 +29,7 @@ class Settings:
     voice_stream: bool = True        # start on each phrase while the person is still talking
     my_words: str = "StampR, T3 Code, Ритъм"   # names to spell right (into Whisper's prompt)
     only_my_voice: bool = True       # with a voice profile: skip phrases in other voices
+    send_pause: float = 6.0          # while dictating, messages are sent only after this much quiet (or the mic is off)
     silence_stop: float = 0.0        # end recording after this much quiet; 0 = only by hand (toggle key)
     max_steps: int = 30              # model turns per request
     confirm_risky: bool = False      # ask before closing, deleting, sending (off: approve everything)

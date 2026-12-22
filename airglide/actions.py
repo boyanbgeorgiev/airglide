@@ -35,11 +35,19 @@ class Env:
     point: Callable[[float, float, str], None]
     focus_target: Callable[[], dict | None]   # puts keyboard focus back on the person's app
     target_info: Callable[[], dict | None]
+    # The dictation of the request being worked on: {"active", "phrases", "quiet", "recognising",
+    # "unread", "pause"}, or None when there is none to wait for.
+    dictation: Callable[[], dict | None] | None = None
 
 
 # Computer toolset member names -> the same action under the Claude Code (MCP) names.
 CLICKS = {"left_click": (BTN_LEFT, 1), "right_click": (BTN_RIGHT, 1), "middle_click": (BTN_MIDDLE, 1),
           "double_click": (BTN_LEFT, 2), "triple_click": (BTN_LEFT, 3)}
+
+
+# Enter after typing usually sends what was typed (chat, email, T3, search boxes).
+SEND_KEYS = {"return", "enter", "kp_enter", "ctrl+return", "ctrl+enter"}
+MAX_WAIT = 600.0
 
 
 class Executor:
@@ -53,6 +61,7 @@ class Executor:
         self.shots = 0
         self.cancel = threading.Event()
         self.confirmed = False   # one approval covers the rest of the request
+        self.typed = False   # text typed and not yet sent with Enter (in the same app)
 
     # ------------------------------------------------------------ helpers
     def check(self) -> None:
@@ -79,6 +88,49 @@ class Executor:
 
     # ------------------------------------------------------------ actions
     def do(self, name: str, args: dict) -> list:
+        out = self._do(name, args)
+        if name in ("type", "type_text"):
+            self.typed = True
+        elif name in ("open_url", "open_app", "switch_to_app"):
+            self.typed = False
+        return out
+
+    def wait_for_dictation(self, what: str) -> str:
+        """Hold a send until the person has finished dictating it.
+
+        Done means the microphone is off, or they have been quiet for a clear pause with nothing
+        left to recognise. If more was said meanwhile (or pieces are still unread), the message
+        the model wrote is incomplete: nothing is sent and the model is told to rewrite it.
+        """
+        get = self.env.dictation
+        st = _safe_call(get)
+        if not st:
+            return "No dictation is going on."
+        start, began, waited = st["phrases"], time.time(), False
+        while st and st["active"] and (st["recognising"] or st["quiet"] < st["pause"]):
+            if not waited:
+                self.env.status("Чакам да довършиш — спри микрофона, за да пратя…")
+                waited = True
+            self.check()
+            if time.time() - began > MAX_WAIT:
+                raise ToolError(f"Nothing was {what}: they have been talking for {int(MAX_WAIT / 60)} minutes. "
+                                "Wait for [done speaking].")
+            time.sleep(0.2)
+            st = _safe_call(get) or st
+        if waited:
+            time.sleep(0.4)   # a phrase recognised just now reaches the request
+            st = _safe_call(get) or st
+        if st["phrases"] > start or st["unread"]:
+            raise ToolError(
+                f"Nothing was {what}: the person was still dictating and said more after you wrote this "
+                "message. Their newer words arrive as [more] / [done speaking] messages: read them, then "
+                "send the complete message once, with everything they said. If nothing is to be done "
+                "until then, reply WAITING.")
+        if not st["active"]:
+            return "They have finished dictating."
+        return f"They paused for {st['quiet']:.0f} s with nothing new."
+
+    def _do(self, name: str, args: dict) -> list:
         self.check()
         vin = self.env.vin
         text = args.get("text")
@@ -139,6 +191,8 @@ class Executor:
             x, y = self.xy(args["x"], args["y"])
             self.env.point(x, y, args.get("label", ""))
             return [("text", "Shown.")]
+        if name == "wait_until_done_speaking":
+            return [("text", self.wait_for_dictation("sent") + " Go ahead and send.")]
         if name == "confirm_with_user":
             if not self.confirm_risky:   # they turned confirmations off: approved without asking
                 return [("text", "approved")]
@@ -153,6 +207,7 @@ class Executor:
             from . import context
             where = args.get("project") or args.get("thread") or ""
             what = "започна задача в T3 Code" if name == "t3_start_task" else "пратя съобщение в T3 Code"
+            self.wait_for_dictation("sent to T3 Code")
             if self.confirm_risky and not self.env.confirm(f"Да {what} ({where}): „{args['message'][:140]}“?"):
                 return [("text", "declined")]
             try:
@@ -209,6 +264,10 @@ class Executor:
             desktop.paste_text(vin, text or "", into)
         elif name == "key":
             combo = (text or args.get("combo") or "").strip()
+            if combo.lower().replace(" ", "") in SEND_KEYS and self.typed:
+                self.wait_for_dictation("sent (Enter was not pressed)")
+                into = self._focus_for_input(args.get("window"))   # waiting may have taken a while
+                self.typed = False
             if combo.lower().replace(" ", "") in RISKY_KEYS:
                 self.risky(f"Да натисна {combo}? Това може да затвори или изтрие нещо.")
             self.env.status(f"Натискам {combo}…")
@@ -293,3 +352,12 @@ class Executor:
         if w:
             kwin.activate(w["id"])
         return [("text", f"Started {app.name}." + ("" if w else " Its window has not appeared yet."))]
+
+
+def _safe_call(fn):
+    if fn is None:
+        return None
+    try:
+        return fn()
+    except Exception:
+        return None

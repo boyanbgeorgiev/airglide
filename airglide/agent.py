@@ -34,6 +34,7 @@ How to work:
 - Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.
 - If something blocks you (a login, a captcha, a missing app), stop and say what is needed.
 - For their projects, recent work or files, call laptop_context first.
+- Messages that get sent (t3_start_task, t3_send, an email, a chat message, a post, a form) must contain everything they dictate, so never send one while they are still talking: until [done speaking] the text may be unfinished. You may open things and type a draft early, but send it only after [done speaking], or call wait_until_done_speaking right before the send click. t3_start_task, t3_send and Enter after typing wait for the end of the dictation by themselves; if they say the person said more, nothing was sent: put the newer words in and send the complete message once.
 - "Earlier:" at the start of a conversation lists recent requests and what was done; use it to understand follow-ups like "and now send it" or "undo that".
 
 Spoken requests arrive while the person is still talking, one phrase at a time:
@@ -98,6 +99,12 @@ CUSTOM_TOOLS = [
             "thread": {"type": "string", "description": "Thread title or id from laptop_context"},
             "message": {"type": "string"}},
             "required": ["thread", "message"], "additionalProperties": False},
+        "strict": True,
+    },
+    {
+        "name": "wait_until_done_speaking",
+        "description": "While the person is dictating a message to be sent (email, chat, post, form), call this right before the final send click. It returns once they have finished (microphone off, or a clear pause); it fails if they said more meanwhile, and then you complete the text first. t3_start_task, t3_send and Enter after typing wait by themselves.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
         "strict": True,
     },
     {
