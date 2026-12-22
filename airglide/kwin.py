@@ -41,6 +41,15 @@ class _Reply(dbus.service.Object):
         if handler:
             handler()
 
+    @dbus.service.method(IFACE, in_signature="s", out_signature="")
+    def activated(self, payload):
+        handler = _handlers.get("__activated__")
+        if handler:
+            try:
+                handler(json.loads(str(payload)))
+            except ValueError:
+                pass
+
 
 def on_command(name: str, handler) -> None:
     """Called (on the GLib thread) when `airglide <name>` is run while the app is open."""
@@ -148,6 +157,37 @@ def active_window() -> dict | None:
     return run(WINDOW_FIELDS + "var w = workspace.activeWindow; reply(w ? info(w) : null);")
 
 
+WATCH_PLUGIN = "airglide_watch"
+
+
+def watch_activation(handler) -> None:
+    """handler(window info) runs (on the GLib thread) whenever another app's window becomes active.
+
+    A KWin script stays loaded for this, so the app always knows which window the person (or
+    the assistant) is working in, without asking KWin at the moment it matters.
+    """
+    start()
+    _handlers["__activated__"] = handler
+    scripting = _bus.get_object("org.kde.KWin", "/Scripting")
+    try:
+        scripting.unloadScript(WATCH_PLUGIN, dbus_interface="org.kde.kwin.Scripting")
+    except dbus.DBusException:
+        pass
+    script = WINDOW_FIELDS + """
+function send(w) {
+  if (w && w.resourceClass !== "airglide" && w.normalWindow)
+    callDBus(%s, %s, %s, "activated", JSON.stringify(info(w)));
+}
+workspace.windowActivated.connect(send);
+send(workspace.activeWindow);
+""" % (json.dumps(_bus.get_unique_name()), json.dumps(OBJ_PATH), json.dumps(IFACE))
+    path = os.path.join(tempfile.gettempdir(), f"airglide-watch-{os.getuid()}.js")
+    with open(path, "w") as f:
+        f.write(script)
+    sid = scripting.loadScript(path, WATCH_PLUGIN, dbus_interface="org.kde.kwin.Scripting", signature="ss")
+    _bus.get_object("org.kde.KWin", f"/Scripting/Script{int(sid)}").run(dbus_interface="org.kde.kwin.Script")
+
+
 def activate(window_id: str) -> bool:
     return bool(run(WINDOW_FIELDS + """
 var id = %s; var found = false;
@@ -187,7 +227,7 @@ reply(found);""" % json.dumps(window_id)))
 
 
 def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: int = 0,
-              activate: bool = False, screen_of: str | None = None) -> dict | None:
+              activate: bool = False, screen_of: str | None = None, restore: str | None = None) -> dict | None:
     """Place one of airglide's own windows. Wayland apps cannot move themselves; KWin can.
 
     mode 'bottom': centred near the bottom of the active screen (or of the screen holding
@@ -195,7 +235,7 @@ def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: i
     top centre of that screen; mode 'at': top-left at x, y in desktop pixels.
     """
     return run("""
-var caption = %s, mode = %s, W = %d, H = %d, X = %d, Y = %d, act = %s, ref = %s;
+var caption = %s, mode = %s, W = %d, H = %d, X = %d, Y = %d, act = %s, ref = %s, restore = %s;
 var me = null;
 workspace.stackingOrder.forEach(function(w){ if (w.resourceClass === "airglide" && w.caption === caption) me = w; });
 if (!me) { reply(null); } else {
@@ -215,9 +255,11 @@ if (!me) { reply(null); } else {
   me.onAllDesktops = true;
   if (act) workspace.activeWindow = me;
   if (!act && workspace.activeWindow === me) {
-    // A window that only shows something must not keep the keyboard.
+    // A window that only shows something must not keep the keyboard: give it back to the
+    // window that had it (not just the topmost one, which may be another app).
     var order = workspace.stackingOrder, back = null;
-    for (var i = order.length - 1; i >= 0; i--) {
+    if (restore) order.forEach(function(w){ if (String(w.internalId) === restore) back = w; });
+    for (var i = order.length - 1; i >= 0 && !back; i--) {
       var w = order[i];
       if (w.resourceClass !== "airglide" && w.normalWindow && !w.minimized) { back = w; break; }
     }
@@ -225,7 +267,7 @@ if (!me) { reply(null); } else {
   }
   reply({x: X, y: Y});
 }""" % (json.dumps(caption), json.dumps(mode), width, height, x, y,
-        "true" if activate else "false", json.dumps(screen_of)))
+        "true" if activate else "false", json.dumps(screen_of), json.dumps(restore)))
 
 
 def own_offset(caption: str) -> dict | None:

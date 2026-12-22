@@ -34,7 +34,7 @@ fi
 
 say "Python среда в $VENV"
 [[ -x "$VENV/bin/python" ]] || python3 -m venv --system-site-packages "$VENV"
-"$VENV/bin/pip" install -q --upgrade anthropic faster-whisper keyring
+"$VENV/bin/pip" install -q --upgrade anthropic faster-whisper keyring sherpa-onnx
 
 say "Копирам приложението"
 rm -rf "$DATA/app"
@@ -81,10 +81,20 @@ say "Модел за разпознаване на говор (свалят се
 "$VENV/bin/python" -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')" \
   || echo "  (ще се свали при първото говорене)"
 
+say "Модел за гласов отпечатък (~26 MB, за „Настрой гласа ми“)"
+PYTHONPATH="$DATA/app" "$VENV/bin/python" -c "from airglide import voice; voice.download_model()" \
+  || echo "  (ще се свали при настройката на гласа)"
+
 say "Готово. Пускам Airglide…"
 "$BIN/airglide" quit >/dev/null 2>&1 || true
-sleep 1
-nohup "$BIN/airglide" show >/dev/null 2>&1 &
+# The old one needs a moment to close (it stops Claude Code); the new one exits if the old
+# still holds the bus name, so wait for the name to be free.
+for _ in $(seq 1 30); do
+  gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+    -m org.freedesktop.DBus.NameHasOwner org.airglide.Linux 2>/dev/null | grep -q true || break
+  sleep 0.5
+done
+setsid nohup "$BIN/airglide" show >/dev/null 2>&1 < /dev/null &
 echo
 echo "  Meta+Alt+G  — лентата (пиши)"
 echo "  Meta+Space  — микрофон: пуска и спира диктовката"

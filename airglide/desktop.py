@@ -250,21 +250,45 @@ def is_own(w: dict | None) -> bool:
                         (w.get("desktopFile") or "").lower() == OWN_APP_ID)
 
 
+BROWSERS = {"zen", "firefox", "chromium", "chrome", "google-chrome", "brave", "brave-browser", "vivaldi",
+            "opera", "microsoft-edge", "librewolf", "floorp", "org.mozilla.firefox"}
+# Apps whose window titles echo conversation or command text: a title match there is
+# usually an accident (a T3 Code thread called "Google Play …" is not Google Play).
+CHATTY_TITLES = {"com.t3tools.t3code", "t3code", "t3 code", "konsole", "org.kde.konsole", "kitty", "alacritty",
+                 "foot", "org.gnome.ptyxis", "code", "code-oss", "cursor", "kate", "org.kde.kate"}
+
+
 def find_window(query: str) -> dict | None:
+    """The window for an app name, or else for a part of a window title.
+
+    The app name wins over titles. Among title matches browsers come first and apps whose
+    titles are free text (chat and terminal apps, editors) last.
+    """
     q = _norm(ALIASES.get(_norm(query), query))
     app = find_app(query)
     app_keys = set()
     if app:
         app_keys = {_norm(app.id.removesuffix(".desktop")), _norm(app.name),
                     _norm(app.id.removesuffix(".desktop").split(".")[-1])}
-    for w in kwin.windows():
+    by_app, by_title = [], []
+    for w in kwin.windows():   # topmost first
         if is_own(w):
             continue
         keys = {_norm(w.get("app") or ""), _norm(w.get("desktopFile") or ""),
                 _norm((w.get("desktopFile") or "").split(".")[-1])}
-        if q in keys or (app_keys & keys) or (len(q) > 2 and q in _norm(w.get("title", ""))):
-            return w
-    return None
+        cq = re.sub(r"\W", "", q)
+        if q in keys or (app_keys & keys) or (len(cq) >= 4 and any(
+                re.sub(r"\W", "", k).endswith(cq) for k in keys if k)):
+            by_app.append(w)
+        elif len(q) > 2 and q in _norm(w.get("title", "")):
+            by_title.append(w)
+    if by_app:
+        return by_app[0]
+    def rank(w):
+        a = (w.get("app") or "").lower()
+        return (a in CHATTY_TITLES, a not in BROWSERS)
+    by_title.sort(key=rank)
+    return by_title[0] if by_title else None
 
 
 def wait_for_window(query: str, timeout: float = 8.0) -> dict | None:

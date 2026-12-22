@@ -124,7 +124,9 @@ class Listener:
         self.language = language or None
         self.cloud = cloud          # callable(pcm, prompt) -> text, or None for this computer only
         self.cloud_error = ""       # why the last cloud attempt failed, if it did
-        self.vocabulary = ""        # names worth spelling right (apps, projects), for the prompt
+        self.vocabulary = ""        # names worth spelling right (their words, apps, projects), for the prompt
+        self.corrections: dict[str, str] = {}   # Whisper's usual mistakes for their voice -> fixes
+        self.voice_check = None     # voice.VoiceCheck: skip phrases that aren't their voice
         self.save_to = None         # path for the last dictation's audio (spoken parts only)
         self._model = None
         self._model_lock = threading.Lock()
@@ -162,21 +164,28 @@ class Listener:
         if self.language in (None, "bg"):
             parts.append(MIXED_STYLE)
         if self.vocabulary:
-            parts.append(self.vocabulary[:150])
+            parts.append(self.vocabulary[:200])
         if before:
             parts.append(before[-160:])
         return " ".join(parts)
 
     def transcribe(self, pcm: bytes, prompt: str = "") -> str:
+        text = None
         if self.cloud:
             try:
-                return _clean(self.cloud(pcm, self._prompt(prompt)))
+                text = self.cloud(pcm, self._prompt(prompt))
             except Exception as e:
                 self.cloud_error = str(e) or type(e).__name__
-        return _clean(self._local(pcm, prompt))
+        if text is None:
+            text = self._local(pcm, prompt)
+        text = _clean(text)
+        if text and self.corrections:
+            from .voice import apply
+            text = apply(text, self.corrections)
+        return text
 
     def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
-               max_seconds: float = 3600.0) -> str:
+               max_seconds: float = 3600.0, on_rejected=None) -> str:
         """Record until stop() or silence_stop seconds of quiet after speech (0 = only stop()).
 
         on_phrase(text) gets each new piece of text as soon as it is recognised.
@@ -194,6 +203,18 @@ class Listener:
         spoken: list[bytes] = []
         jobs: queue.Queue = queue.Queue()
 
+        def keep(pcm: bytes) -> bool:
+            """Only their voice, when there is a voice profile."""
+            if not self.voice_check:
+                return True
+            try:
+                ok = self.voice_check.accept(pcm)
+            except Exception:
+                return True
+            if not ok and on_rejected:
+                on_rejected()
+            return ok
+
         def worker():
             done = False
             while not done:
@@ -201,7 +222,9 @@ class Listener:
                 if pcm is None:
                     return
                 spoken.append(pcm)
-                batch = [pcm]
+                batch = [pcm] if keep(pcm) else []
+                if not batch:
+                    continue
                 if self.cloud:
                     # Keep under Groq's request rate: phrases that come meanwhile go together.
                     while not self._discard and (wait := self.cloud.wait_time()) > 0:
@@ -213,7 +236,8 @@ class Listener:
                             done = True
                             break
                         spoken.append(nxt)
-                        batch.append(nxt)
+                        if keep(nxt):
+                            batch.append(nxt)
                 if self._discard:
                     return
                 while not done:   # and whatever is already waiting
@@ -225,7 +249,8 @@ class Listener:
                         done = True
                     else:
                         spoken.append(nxt)
-                        batch.append(nxt)
+                        if keep(nxt):
+                            batch.append(nxt)
                 try:
                     t = self.transcribe(bytes(int(0.2 * BYTES_PER_SEC)).join(batch), " ".join(texts))
                 except Exception:
@@ -309,6 +334,47 @@ class Listener:
             except OSError:
                 pass
         return " ".join(texts).strip()
+
+
+def record_phrase(on_level=None, quiet: float = 1.3, max_seconds: float = 20.0,
+                  stop: threading.Event | None = None) -> bytes:
+    """Record one spoken phrase: from the first sound until `quiet` seconds of silence."""
+    cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+    if not shutil.which("pw-record"):
+        cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    audio = bytearray()
+    noise, heard, last_loud, started = None, False, time.time(), time.time()
+    try:
+        while time.time() - started < max_seconds and not (stop and stop.is_set()):
+            data = proc.stdout.read(CHUNK * 2)
+            if not data:
+                break
+            samples = array.array("h", data)
+            rms = math.sqrt(sum(x * x for x in samples) / max(len(samples), 1))
+            if noise is None:
+                noise = min(rms, 600.0)
+            elif rms < noise:
+                noise = noise * 0.7 + rms * 0.3
+            else:
+                noise += (rms - noise) * 0.005
+            if on_level:
+                on_level(min(1.0, rms / 6000))
+            now = time.time()
+            if rms > max(noise * 2.5, 500):
+                heard, last_loud = True, now
+            audio += data
+            if not heard:
+                audio = audio[-int(0.4 * BYTES_PER_SEC):]   # a little lead-in only
+            elif now - last_loud >= quiet:
+                break
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    return bytes(audio) if heard else b""
 
 
 class Speaker:

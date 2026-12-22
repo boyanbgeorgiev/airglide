@@ -1,6 +1,7 @@
 """The interface: tray icon, the floating bar, the pointer, settings."""
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import subprocess
@@ -14,11 +15,12 @@ from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIco
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
+                               QPlainTextEdit, QProgressBar, QPushButton, QSystemTrayIcon,
+                               QToolButton, QVBoxLayout, QWidget)
 
 from . import commands, config, context, desktop, history, kwin
 from .inputdev import VirtualInput
-from .speech import GroqTranscriber, Listener, Speaker
+from .speech import GroqTranscriber, Listener, Speaker, record_phrase
 
 BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
@@ -417,6 +419,194 @@ class SettingsDialog(QDialog):
         return None
 
 
+# --------------------------------------------------------------------------- voice setup
+
+class VoiceSetupDialog(QDialog):
+    """Read a few sentences once: voice print, their words, Whisper's usual mistakes."""
+
+    result_ready = Signal(int, str, float)    # index, what was heard, accuracy
+    failed = Signal(str)
+    level = Signal(float)
+    saved = Signal(str)
+
+    def __init__(self, settings: config.Settings, cloud, parent=None):
+        super().__init__(parent)
+        from . import voice
+        self.voice = voice
+        self.settings = settings
+        self.cloud = cloud
+        self.setWindowTitle("Airglide — настрой гласа ми")
+        self.setMinimumWidth(620)
+        self.recordings: dict[int, tuple[bytes, str]] = {}
+        self.idx = 0
+        self.stop_rec = threading.Event()
+
+        intro = QLabel("Прочети на глас изреченията едно по едно (натисни „Запиши“, говори, спри — "
+                       "записът спира сам след кратка пауза). От тях Airglide научава гласа ти, за да "
+                       "пропуска чужди гласове, и какво обикновено бърка при теб. Всичко остава на "
+                       "лаптопа; само текстът се разпознава от Groq, както при диктовка.")
+        intro.setWordWrap(True)
+        self.words = QLineEdit(settings.my_words)
+        self.words.setPlaceholderText("StampR, T3 Code, Ритъм…")
+        self.words.editingFinished.connect(self._refresh_sentences)
+        self.fixes = QPlainTextEdit(voice.format_corrections(voice.load_corrections()))
+        self.fixes.setPlaceholderText("Стампер → StampR\nТ3 код → T3 Code")
+        self.fixes.setFixedHeight(90)
+        self.only_mine = QCheckBox("Слушай само моя глас (пропускай чужди гласове)")
+        self.only_mine.setChecked(settings.only_my_voice)
+        form = QFormLayout()
+        form.addRow("Моите думи", self.words)
+        form.addRow("Поправки", self.fixes)
+        form.addRow("", self.only_mine)
+
+        self.count = QLabel()
+        self.sentence = QLabel()
+        self.sentence.setWordWrap(True)
+        self.sentence.setStyleSheet("font-size:20px; padding:10px; background:#20232e; color:white;"
+                                    "border-radius:10px;")
+        self.heard = QLabel()
+        self.heard.setWordWrap(True)
+        self.meter = QProgressBar()
+        self.meter.setRange(0, 100)
+        self.meter.setTextVisible(False)
+        self.meter.setFixedHeight(6)
+        self.rec = QPushButton("● Запиши")
+        self.prev = QPushButton("← Назад")
+        self.next = QPushButton("Напред →")
+        self.save = QPushButton("Запази")
+        self.rec.clicked.connect(self._record)
+        self.prev.clicked.connect(lambda: self._go(self.idx - 1))
+        self.next.clicked.connect(lambda: self._go(self.idx + 1))
+        self.save.clicked.connect(self._save)
+        row = QHBoxLayout()
+        for b in (self.prev, self.rec, self.next):
+            row.addWidget(b)
+        row.addStretch(1)
+        row.addWidget(self.save)
+        lay = QVBoxLayout(self)
+        lay.addWidget(intro)
+        lay.addLayout(form)
+        lay.addWidget(self.count)
+        lay.addWidget(self.sentence)
+        lay.addWidget(self.meter)
+        lay.addWidget(self.heard)
+        lay.addLayout(row)
+        self.result_ready.connect(self._on_result)
+        self.failed.connect(lambda t: (self.heard.setText(t), self.rec.setEnabled(True)))
+        self.level.connect(lambda v: self.meter.setValue(int(v * 100)))
+        self.saved.connect(self._on_saved)
+        self._refresh_sentences()
+
+    def _refresh_sentences(self):
+        self.items = self.voice.sentences(self.voice.parse_words(self.words.text()))
+        self._go(min(self.idx, len(self.items) - 1))
+
+    def _go(self, i: int):
+        self.idx = max(0, min(i, len(self.items) - 1))
+        self.count.setText(f"Изречение {self.idx + 1} от {len(self.items)} · записани: {len(self.recordings)}")
+        self.sentence.setText(self.items[self.idx])
+        done = self.recordings.get(self.idx)
+        self.heard.setText(f"Чух: „{done[1]}“" if done else "")
+        self.prev.setEnabled(self.idx > 0)
+        self.next.setEnabled(self.idx < len(self.items) - 1)
+        self.save.setEnabled(len(self.recordings) >= 4)
+
+    def _record(self):
+        self.rec.setEnabled(False)
+        self.heard.setText("Говори… (спира сам след пауза)")
+        i, expected = self.idx, self.items[self.idx]
+        words = self.voice.parse_words(self.words.text())
+
+        def run():
+            try:
+                pcm = record_phrase(on_level=self.level.emit, stop=self.stop_rec)
+                if not pcm:
+                    self.failed.emit("Не чух нищо — опитай пак, по-близо до микрофона.")
+                    return
+                self.recordings[i] = (pcm, "")
+                heard = ""
+                if self.cloud:
+                    # Raw Whisper output (no corrections), with their words in the prompt.
+                    listener = Listener("small", self.settings.voice_language, cloud=self.cloud)
+                    listener.vocabulary = ", ".join(words)
+                    heard = listener.transcribe(pcm)
+                self.recordings[i] = (pcm, heard)
+                self.result_ready.emit(i, heard, self.voice.accuracy(expected, heard) if heard else -1.0)
+            except Exception as e:
+                traceback.print_exc()
+                self.failed.emit(f"Записът не проработи: {e}")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_result(self, i: int, heard: str, acc: float):
+        self.rec.setEnabled(True)
+        self.meter.setValue(0)
+        expected = self.items[i]
+        learned = self.voice.learn(expected, heard, self.voice.parse_words(self.words.text())) if heard else {}
+        if learned:
+            fixes = self.voice.parse_corrections(self.fixes.toPlainText())
+            fixes.update(learned)
+            self.fixes.setPlainText(self.voice.format_corrections(fixes))
+        note = f"Чух: „{heard}“" if heard else "Записах (без Groq ключ не мога да проверя текста)."
+        if acc >= 0:
+            note += f"  · съвпадение {acc:.0%}"
+        if learned:
+            note += "  · научих: " + ", ".join(f"{w} → {r}" for w, r in learned.items())
+        if i < len(self.items) - 1:
+            self._go(i + 1)
+        else:
+            self._go(i)
+        self.heard.setText(note)
+
+    def _save(self):
+        self.save.setEnabled(False)
+        self.rec.setEnabled(False)
+        self.heard.setText("Запазвам гласовия отпечатък…")
+        recs = dict(self.recordings)
+        items = list(self.items)
+
+        def run():
+            v = self.voice
+            try:
+                if v.available():
+                    v.download_model()
+                    embed = v.Embedder()
+                    v.save_profile(v.build_profile([embed(pcm) for pcm, _ in recs.values()]))
+                else:
+                    raise RuntimeError("липсва пакетът sherpa-onnx (пусни ./install.sh)")
+                v.SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
+                from .speech import _wav
+                for i, (pcm, heard) in recs.items():   # for checking recognition later, on their voice
+                    (v.SAMPLES_DIR / f"{i:02d}.wav").write_bytes(_wav(pcm))
+                    (v.SAMPLES_DIR / f"{i:02d}.json").write_text(json.dumps(
+                        {"expected": items[i], "heard": heard}, ensure_ascii=False))
+                self.saved.emit("")
+            except Exception as e:
+                traceback.print_exc()
+                self.saved.emit(str(e))
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_saved(self, error: str):
+        if error:
+            self.heard.setText(f"Гласовият отпечатък не се запази: {error}")
+            self.save.setEnabled(True)
+            self.rec.setEnabled(True)
+            return
+        self.apply()
+        self.accept()
+
+    def apply(self):
+        self.voice.save_corrections(self.voice.parse_corrections(self.fixes.toPlainText()))
+        self.settings.my_words = ", ".join(self.voice.parse_words(self.words.text()))
+        self.settings.only_my_voice = self.only_mine.isChecked()
+        self.settings.save()
+
+    def reject(self):
+        self.stop_rec.set()
+        super().reject()
+
+
 # --------------------------------------------------------------------------- controller
 
 class Airglide(QObject):
@@ -495,6 +685,7 @@ class Airglide(QObject):
         self.menu = QMenu()
         for text, fn in (("Покажи лентата  (Meta+Alt+G)", self.show_bar),
                          (f"Говори  ({TALK_KEY})", self.talk),
+                         ("Настрой гласа ми…", self.open_voice_setup),
                          ("Нов разговор (без история)", self.new_conversation),
                          ("Лентата горе в центъра", self.reset_bar_position),
                          ("Провери настройката", self.check_setup),
@@ -515,6 +706,9 @@ class Airglide(QObject):
                                  focus_target=self._focus_target, target_info=lambda: self.target)
         kwin.export_app()
         self.shortcuts_ok = _safe(kwin.register_shortcuts, SHORTCUTS, lambda a: b.shortcut.emit(a)) or {}
+        # Always know the window they (or the assistant) last worked in: keys go there, never
+        # to a window remembered from when the dictation started.
+        _safe(kwin.watch_activation, self._on_activated)
 
         # Load the speech model in the background so the first "talk" is quick.
         self._load_listener()
@@ -527,7 +721,9 @@ class Airglide(QObject):
         if key:
             cloud = GroqTranscriber(key, s.groq_model, s.voice_language)
         listener = Listener(s.whisper_model, s.voice_language, cloud=cloud)
-        listener.vocabulary = _safe(context.vocabulary) or ""
+        from . import voice
+        listener.vocabulary = ", ".join(voice.parse_words(s.my_words) + [_safe(context.vocabulary) or ""])
+        listener.corrections = voice.load_corrections()
         listener.save_to = str(config.DATA_DIR / "last-dictation.wav")
         return listener
 
@@ -536,6 +732,10 @@ class Airglide(QObject):
         def load():
             if listener.cloud:
                 listener.cloud.warm()
+            from . import voice
+            if self.settings.only_my_voice and voice.has_profile() and voice.available() \
+                    and voice.MODEL_FILE.exists():
+                listener.voice_check = _safe(voice.VoiceCheck)
             _safe(listener.load)
         threading.Thread(target=load, daemon=True).start()
 
@@ -552,7 +752,8 @@ class Airglide(QObject):
         pos = self.settings.extra.get("bar_pos") or {}
         dx, dy = int(pos.get("x", 0)), int(pos.get("y", BAR_TOP))
         threading.Thread(target=lambda: _safe(kwin.place_own, BAR_CAPTION, "top", BAR_WIDTH, h, dx, dy,
-                                              activate=activate, screen_of=ref), daemon=True).start()
+                                              activate=activate, screen_of=ref, restore=ref),
+                         daemon=True).start()
 
     def _on_dragged(self):
         """They are moving the bar: once it settles, remember where (relative to the screen)."""
@@ -580,13 +781,36 @@ class Airglide(QObject):
         if self.bar.isVisible():
             self._place(activate=False)
 
+    def _on_activated(self, w: dict):
+        if w and not desktop.is_own(w):
+            self.target = w
+
     def _remember_target(self):
         w = _safe(kwin.active_window)
         if w and not desktop.is_own(w):
             self.target = w
 
+    def _set_passive(self, passive: bool):
+        """A passive bar never takes the keyboard (dictation, answers, questions); the typing
+        bar does. The flag can only change while the bar is hidden."""
+        if self.bar.testAttribute(Qt.WA_ShowWithoutActivating) == passive:
+            return
+        if self.bar.isVisible():
+            self.bar.hide()
+        self.bar.setWindowFlag(Qt.WindowDoesNotAcceptFocus, passive)
+        self.bar.setAttribute(Qt.WA_ShowWithoutActivating, passive)
+
+    def _show_passive(self):
+        if self.bar.isVisible():
+            return
+        self._set_passive(True)
+        self.bar.adjustSize()
+        self.bar.show()
+        self._place(activate=False)
+
     def show_bar(self):
         self._remember_target()
+        self._set_passive(False)
         self.bar.adjustSize()
         self.bar.show()
         self.bar.raise_()
@@ -596,7 +820,9 @@ class Airglide(QObject):
         self.autohide.stop()
 
     def toggle(self):
-        if self.bar.isVisible() and not self.bar.busy:
+        if self.bar.isVisible() and self.bar.testAttribute(Qt.WA_ShowWithoutActivating):
+            self.show_bar()   # showing an answer or listening: switch to typing
+        elif self.bar.isVisible() and not self.bar.busy:
             self.bar.hide()
         else:
             self.show_bar()
@@ -627,9 +853,7 @@ class Airglide(QObject):
         if not self.bar.isVisible():
             # Show without taking the focus: their app keeps it, and the bar can hide by itself.
             self._remember_target()
-            self.bar.adjustSize()
-            self.bar.show()
-            self._place(activate=False)
+            self._show_passive()
         self.speaker.stop()
         self.voice = True
         with self.work_lock:
@@ -647,7 +871,9 @@ class Airglide(QObject):
         def run():
             try:
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
-                                       on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence)
+                                       on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence,
+                                       on_rejected=lambda: self.bridge.status.emit(
+                                           "↷ пропуснах фраза, която не звучи като твоя глас"))
                 self.bridge.heard.emit(text)
             except Exception as e:
                 traceback.print_exc()
@@ -1009,9 +1235,7 @@ class Airglide(QObject):
         return bool(self._answer and self._answer[0])
 
     def _on_ask(self, question: str):
-        if not self.bar.isVisible():
-            self.bar.show()
-            self._place(activate=False)
+        self._show_passive()
         self.bar.ask(question)
         if self.settings.speak_replies:
             self.speaker.say(question)
@@ -1104,9 +1328,7 @@ class Airglide(QObject):
     def _on_reply(self, text: str):
         self.bar.set_busy(False)
         self.bar.set_reply(text)
-        if not self.bar.isVisible():
-            self.bar.show()
-            self._place(activate=False)
+        self._show_passive()
         if self.settings.speak_replies and not self.bar.listening:
             self.speaker.say(text)
         if self.voice:   # they are not looking at the bar: show the answer briefly, then get out of the way
@@ -1134,6 +1356,16 @@ class Airglide(QObject):
                 self.tray.showMessage("Airglide", "Ключът е запазен " + ("в KWallet." if where == "keyring"
                                                                         else "във файл (без KWallet)."))
 
+    def open_voice_setup(self):
+        if self.bar.listening:
+            self.stop()
+        d = VoiceSetupDialog(self.settings, self.listener.cloud)
+        d.exec()
+        old = self.listener   # pick up the new profile, words and corrections
+        self.listener = self._make_listener()
+        self.listener._model = old._model
+        self._load_listener()
+
     def check_setup(self):
         lines = []
         def row(ok, text):
@@ -1149,6 +1381,12 @@ class Airglide(QObject):
         row(bool(self.shortcuts_ok.get("talk")), "Клавиш Meta+Alt+V")
         row(self.listener._model is not None, f"Локално разпознаване (whisper {self.listener.model_size})"
             + ("" if self.listener._model is not None else " — още се зарежда"))
+        from . import voice
+        if voice.has_profile():
+            row(True, "Гласов отпечатък: " + ("слуша само твоя глас" if self.settings.only_my_voice
+                                               else "записан, но изключен"))
+        else:
+            row(False, "Гласов отпечатък: няма (⋯ → Настрой гласа ми…)")
         if self.settings.speech_service == "groq":
             row(self.listener.cloud is not None, "Точно разпознаване: Groq " + self.settings.groq_model
                 + ("" if self.listener.cloud else " — добави Groq ключ в Настройки"))

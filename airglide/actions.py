@@ -110,7 +110,7 @@ class Executor:
             if not w:
                 raise ToolError(f"No open window matches '{args['name']}'.")
             kwin.activate(w["id"])
-            return [("text", f"Switched to \"{w['title']}\".")]
+            return [("text", f"Switched to {w.get('app')}: \"{w['title']}\".")]
         if name == "list_windows":
             shot = self.shot or self.take_shot()
             lines = []
@@ -148,8 +148,9 @@ class Executor:
                 raise ToolError(str(e))
 
         # Everything below sends input, so the person's app must have focus, not the bar.
+        into = None
         if name in ("type", "type_text", "key", "hold_key"):
-            self.env.focus_target()
+            into = self._focus_for_input(args.get("window"))
         if name in CLICKS or name == "click":
             if name == "click":
                 btn = {"right": BTN_RIGHT, "middle": BTN_MIDDLE}.get(args.get("button", "left"), BTN_LEFT)
@@ -188,7 +189,7 @@ class Executor:
             vin.scroll(direction, amount, x, y, mods=text or args.get("modifiers") or None)
         elif name in ("type", "type_text"):
             self.env.status("Пиша…")
-            desktop.paste_text(vin, text or "", self.env.target_info())
+            desktop.paste_text(vin, text or "", into)
         elif name == "key":
             combo = (text or args.get("combo") or "").strip()
             if combo.lower().replace(" ", "") in RISKY_KEYS:
@@ -200,14 +201,45 @@ class Executor:
         else:
             raise ToolError(f"{name} is not supported here")
         time.sleep(0.15)
+        if into:
+            what = "Typed" if name in ("type", "type_text") else "Pressed"
+            return [("text", f"{what} into {into.get('app')} — \"{into.get('title', '')[:80]}\".")]
         return [("text", "OK")]
+
+    def _focus_for_input(self, window: str | None) -> dict:
+        """Bring the window that should get keys to the front and check that it is there.
+
+        Keys and pasted text go to whatever KWin has active, so nothing is sent until the active
+        window is the intended one: the named window, or else the one the person/assistant last
+        worked in (never Airglide's own bar).
+        """
+        if window:
+            want = desktop.find_window(window)
+            if not want:
+                raise ToolError(f"No open window matches '{window}'. Nothing was typed.")
+            kwin.activate(want["id"])
+            time.sleep(0.1)
+        else:
+            want = self.env.focus_target()
+        act = None
+        for _ in range(5):
+            act = kwin.active_window()
+            if act and not desktop.is_own(act) and (not want or act["id"] == want["id"]):
+                return act
+            if want:
+                kwin.activate(want["id"])
+            time.sleep(0.12)
+        front = f"{act.get('app')} (\"{act.get('title', '')[:60]}\")" if act else "nothing"
+        aim = f"{want.get('app')} (\"{want.get('title', '')[:60]}\")" if want else "the right window"
+        raise ToolError(f"Nothing was typed: {front} is in front instead of {aim}. "
+                        "Bring the right window to the front (switch_to_app) or pass window.")
 
     def _open_app(self, name: str) -> list:
         self.env.status(f"Отварям {name}…")
         w = desktop.find_window(name)
         if w:
             kwin.activate(w["id"])
-            return [("text", f"Already open; brought \"{w['title']}\" to the front.")]
+            return [("text", f"Already open; brought {w.get('app')}: \"{w['title']}\" to the front.")]
         app = desktop.find_app(name)
         if not app:
             raise ToolError(f"No installed app matches '{name}'.")
