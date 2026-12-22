@@ -105,6 +105,13 @@ class CloudflareTranscriber:
     def next_model(self) -> str:
         return self.last_model
 
+    def warm(self) -> None:
+        """Open the connection ahead of time (any answer will do)."""
+        try:
+            self._http.get("https://api.cloudflare.com/client/v4/user/tokens/verify", timeout=5.0)
+        except Exception:
+            pass
+
     def __call__(self, pcm: bytes, prompt: str = "") -> str:
         import base64
         if self.wait_time() > 0:
@@ -144,6 +151,11 @@ class CloudChain:
 
     def wait_time(self) -> float:
         return min(self._wait(p) for p in self.providers)
+
+    def warm(self) -> None:
+        for p in self.providers:
+            if hasattr(p, "warm"):
+                p.warm()
 
     def next_model(self) -> str:
         """The service the next phrase will most likely go to."""

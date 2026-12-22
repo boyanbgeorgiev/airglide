@@ -94,7 +94,14 @@ for _ in $(seq 1 30); do
     -m org.freedesktop.DBus.NameHasOwner org.airglide.Linux 2>/dev/null | grep -q true || break
   sleep 0.5
 done
-setsid nohup "$BIN/airglide" show >/dev/null 2>&1 < /dev/null &
+# Start it as its own user unit: a child of this shell would be stopped together with the
+# terminal or agent session that ran the installer.
+if command -v systemd-run >/dev/null && systemctl --user is-system-running >/dev/null 2>&1 \
+    || systemctl --user show-environment >/dev/null 2>&1; then
+  systemd-run --user --collect --quiet --unit="app-airglide-$(date +%s)" "$BIN/airglide" show
+else
+  setsid nohup "$BIN/airglide" show >/dev/null 2>&1 < /dev/null &
+fi
 echo
 echo "  Meta+Alt+G  — лентата (пиши)"
 echo "  Meta+Space  — микрофон: пуска и спира диктовката"

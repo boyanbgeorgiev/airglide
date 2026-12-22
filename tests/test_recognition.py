@@ -55,6 +55,14 @@ class RecognitionCleanupTest(unittest.TestCase):
         self.assertEqual(chain.last_model, "cloudflare/whisper-large-v3-turbo")
         self.assertEqual(chain.wait_time(), 0.0)
 
+    def test_chain_warms_every_service(self):
+        warmed = []
+        class S:
+            def __init__(self, n): self.n = n
+            def warm(self): warmed.append(self.n)
+        speech.CloudChain([S("groq"), S("cf"), object()]).warm()
+        self.assertEqual(warmed, ["groq", "cf"])
+
     def test_chain_prefers_a_service_that_is_free_now(self):
         used = []
         class Busy:

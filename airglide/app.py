@@ -826,8 +826,8 @@ class Airglide(QObject):
     def _load_listener(self):
         listener = self.listener
         def load():
-            if listener.cloud:
-                listener.cloud.warm()
+            if listener.cloud and hasattr(listener.cloud, "warm"):
+                _safe(listener.cloud.warm)   # a slow or failing service must not stop the rest
             from . import voice
             if self.settings.only_my_voice and voice.has_profile() and voice.available() \
                     and voice.MODEL_FILE.exists():
