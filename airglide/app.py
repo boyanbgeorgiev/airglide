@@ -125,7 +125,7 @@ class Bar(QWidget):
 
         self.mic = QToolButton()
         self.mic.setText("🎤")
-        self.mic.setToolTip(f"Говори ({TALK_KEY}); спира сам, когато замълчиш")
+        self.mic.setToolTip(f"Говори: пуска и спира микрофона ({TALK_KEY})")
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Попитай или кажи какво да направя…  (Esc скрива)")
         self.edit.returnPressed.connect(self._submit)
@@ -375,11 +375,11 @@ class SettingsDialog(QDialog):
         self.stream.setChecked(settings.voice_stream)
         form.addRow("", self.stream)
         self.silence = QComboBox()
-        for label, v in (("след 2 s тишина", 2.0), ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0),
-                         ("само ръчно", 0.0)):
+        for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 2 s тишина", 2.0),
+                         ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0)):
             self.silence.addItem(label, v)
         i = self.silence.findData(float(settings.silence_stop))
-        self.silence.setCurrentIndex(i if i >= 0 else 1)
+        self.silence.setCurrentIndex(i if i >= 0 else 0)
         form.addRow("Спирай записа", self.silence)
         note = QLabel("Абонаментът ползва лимита ти в claude.ai (общ с Claude Code).\n"
                       "API ключът ползва кредитите в console.anthropic.com; пази се в KWallet.\n"
@@ -670,7 +670,8 @@ class Airglide(QObject):
         if heard:
             lines = ["„" + heard + "“"]
         elif self.bar.listening:
-            lines = [f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)"]
+            lines = [f"Слушам… {TALK_KEY} или ● спира микрофона" if not self.settings.silence_stop
+                     else f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)"]
         else:
             lines = []
         if self.live_status:
@@ -856,20 +857,28 @@ class Airglide(QObject):
                     self.req_log[d]["reply"] = reply
                 with self.work_lock:
                     self.replies[d] = reply   # the latest answer of each request, until shown
-                if self.pending:
-                    self.bridge.status.emit(reply)
+                if self.pending or self.bar.listening:
+                    self.bridge.status.emit(reply)   # still dictating: show it as it comes
+            self._flush_history(d)
         self._flush_history(prev)
         self.bridge.done.emit("")
 
     def _flush_history(self, d: int | None):
-        """Write request d to the history once it is over (recorded and answered)."""
+        """Write what request d asked and got so far to the history, once it has an answer.
+
+        A long dictation goes in as several entries, one per answer, rather than one at the end.
+        """
         if d is None:
             return
         with self.work_lock:
-            busy = (self.working and self.cur_id == d) or any(e["id"] == d for e in self.pending)
-            if busy or d not in self.ended or d not in self.req_log:
+            busy = any(e["id"] == d for e in self.pending)
+            log = self.req_log.get(d)
+            if busy or log is None or not (log["ask"] and log["reply"]) and d not in self.ended:
                 return
-            log = self.req_log.pop(d)
+            if d in self.ended:
+                self.req_log.pop(d)
+            else:
+                self.req_log[d] = {"ask": [], "did": [], "reply": ""}
         if log["ask"] and log["reply"]:
             app = (self.target or {}).get("app", "")
             _safe(history.add, " ".join(log["ask"]), log["reply"], log["did"], app)

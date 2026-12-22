@@ -27,7 +27,7 @@ class Settings:
     groq_model: str = "whisper-large-v3"
     voice_language: str = "bg"       # Bulgarian also keeps English words in Latin; "" = detect
     voice_stream: bool = True        # start on each phrase while the person is still talking
-    silence_stop: float = 3.0        # end recording after this much quiet; 0 = only by hand
+    silence_stop: float = 0.0        # end recording after this much quiet; 0 = only by hand (toggle key)
     max_steps: int = 30              # model turns per request
     confirm_risky: bool = True       # ask before closing, deleting, sending
     extra: dict = field(default_factory=dict)

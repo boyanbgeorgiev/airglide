@@ -175,8 +175,8 @@ class Listener:
                 self.cloud_error = str(e) or type(e).__name__
         return _clean(self._local(pcm, prompt))
 
-    def listen(self, on_level=None, on_phrase=None, silence_stop: float = 3.0,
-               max_seconds: float = 600.0) -> str:
+    def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
+               max_seconds: float = 3600.0) -> str:
         """Record until stop() or silence_stop seconds of quiet after speech (0 = only stop()).
 
         on_phrase(text) gets each new piece of text as soon as it is recognised.
@@ -287,7 +287,7 @@ class Listener:
                     phrase = phrase[-int(0.5 * BYTES_PER_SEC):]  # keep a little lead-in only
                 if silence_stop and heard_any and now - last_loud >= silence_stop:
                     break   # they are done
-                if not heard_any and now - started >= max(NOTHING_HEARD, silence_stop or 0):
+                if silence_stop and not heard_any and now - started >= max(NOTHING_HEARD, silence_stop):
                     break   # nobody is talking
         finally:
             proc.terminate()
