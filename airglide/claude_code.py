@@ -22,13 +22,18 @@ import threading
 import time
 from pathlib import Path
 
-from .agent import SESSION_IDLE, SYSTEM as API_SYSTEM, request_context
+from .agent import SESSION_IDLE, request_context, system_prompt
 from .config import DATA_DIR
 
-SYSTEM = API_SYSTEM.replace(
-    "with the computer tools, plus tools to open apps",
-    "with the airglide tools (screenshot, click, type_text, key, scroll, drag), plus tools to open apps",
-) + "\n\nCoordinates are pixels in the latest screenshot. Take a screenshot before clicking."
+def code_system(settings) -> str:
+    return _for_code(system_prompt(settings))
+
+
+def _for_code(text: str) -> str:
+    return text.replace(
+        "with the computer tools, plus tools to open apps",
+        "with the airglide tools (screenshot, click, type_text, key, scroll, drag), plus tools to open apps",
+    ) + "\n\nCoordinates are pixels in the latest screenshot. Take a screenshot before clicking."
 
 MAX_SHOTS = 15   # screenshots in one conversation before the next request starts fresh
 
@@ -87,7 +92,7 @@ class CodeAgent:
                "--allowedTools", "mcp__airglide", "--permission-mode", "dontAsk",
                "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
                "--replay-user-messages",
-               "--system-prompt", SYSTEM, "--effort", self.settings.effort]
+               "--system-prompt", code_system(self.settings), "--effort", self.settings.effort]
         if self.settings.code_model:
             cmd += ["--model", self.settings.code_model]
         env = {k: v for k, v in os.environ.items()

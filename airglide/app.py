@@ -1226,6 +1226,8 @@ class Airglide(QObject):
 
     # Called from worker threads.
     def _confirm(self, question: str) -> bool:
+        if not self.settings.confirm_risky:
+            return True   # they turned confirmations off: approve without asking
         self._answered.clear()
         self._answer = []
         self.bridge.ask.emit(question)

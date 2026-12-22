@@ -71,3 +71,21 @@ class FocusTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoConfirmTest(unittest.TestCase):
+    def test_confirmations_off_approves_without_asking(self):
+        from airglide import agent, config
+        asked = []
+        env = Env(vin=mock.Mock(), desktop_w=1920, desktop_h=1080, status=lambda t: None,
+                  confirm=lambda q: asked.append(q) or False, point=lambda *a: None,
+                  focus_target=lambda: None, target_info=lambda: None)
+        ex = Executor(env, confirm_risky=False)
+        self.assertEqual(ex.do("confirm_with_user", {"question": "Да изпратя?"}), [("text", "approved")])
+        with mock.patch("airglide.context.t3_send", return_value="Sent."):
+            self.assertEqual(ex.do("t3_send", {"thread": "x", "message": "hi"}), [("text", "Sent.")])
+        self.assertEqual(asked, [])
+        off = agent.system_prompt(config.Settings(confirm_risky=False))
+        self.assertNotIn("call confirm_with_user and stop", off)
+        self.assertIn("without asking first", off)
+        self.assertIn("call confirm_with_user and stop", agent.system_prompt(config.Settings(confirm_risky=True)))

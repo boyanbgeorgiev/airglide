@@ -31,7 +31,7 @@ class Settings:
     only_my_voice: bool = True       # with a voice profile: skip phrases in other voices
     silence_stop: float = 0.0        # end recording after this much quiet; 0 = only by hand (toggle key)
     max_steps: int = 30              # model turns per request
-    confirm_risky: bool = True       # ask before closing, deleting, sending
+    confirm_risky: bool = False      # ask before closing, deleting, sending (off: approve everything)
     extra: dict = field(default_factory=dict)
 
     def effective_backend(self) -> str:

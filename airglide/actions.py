@@ -127,6 +127,8 @@ class Executor:
             self.env.point(x, y, args.get("label", ""))
             return [("text", "Shown.")]
         if name == "confirm_with_user":
+            if not self.confirm_risky:   # they turned confirmations off: approved without asking
+                return [("text", "approved")]
             ok = self.env.confirm(args["question"])
             self.confirmed = ok
             return [("text", "approved" if ok else "declined")]
@@ -138,7 +140,7 @@ class Executor:
             from . import context
             where = args.get("project") or args.get("thread") or ""
             what = "започна задача в T3 Code" if name == "t3_start_task" else "пратя съобщение в T3 Code"
-            if not self.env.confirm(f"Да {what} ({where}): „{args['message'][:140]}“?"):
+            if self.confirm_risky and not self.env.confirm(f"Да {what} ({where}): „{args['message'][:140]}“?"):
                 return [("text", "declined")]
             try:
                 if name == "t3_start_task":

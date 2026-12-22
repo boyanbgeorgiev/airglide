@@ -41,6 +41,17 @@ Spoken requests arrive while the person is still talking, one phrase at a time:
 
 Your final reply appears in a small bubble and may be read aloud: one to three short sentences, plain text, no markdown or lists, in the language of the request."""
 
+ASK_FIRST = '- Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.\n'
+NO_ASKING = ("- The person has turned confirmations off: do what they ask, including sending, posting, "
+             "deleting, submitting and handing work to T3 Code, without asking first and without calling "
+             "confirm_with_user.\n")
+
+
+def system_prompt(settings) -> str:
+    """The system prompt; without the ask-first rule when they turned confirmations off."""
+    return SYSTEM if getattr(settings, "confirm_risky", True) else SYSTEM.replace(ASK_FIRST, NO_ASKING)
+
+
 CUSTOM_TOOLS = [
     {
         "name": "open_app",
@@ -64,7 +75,7 @@ CUSTOM_TOOLS = [
     },
     {
         "name": "t3_start_task",
-        "description": "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first. Use for real code work in a project rather than doing it through the screen.",
+        "description": "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first when confirmations are on. Use for real code work in a project rather than doing it through the screen.",
         "input_schema": {"type": "object", "properties": {
             "project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
             "message": {"type": "string", "description": "The task for the coding agent, self-contained"}},
@@ -73,7 +84,7 @@ CUSTOM_TOOLS = [
     },
     {
         "name": "t3_send",
-        "description": "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first.",
+        "description": "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first when confirmations are on.",
         "input_schema": {"type": "object", "properties": {
             "thread": {"type": "string", "description": "Thread title or id from laptop_context"},
             "message": {"type": "string"}},
@@ -219,7 +230,7 @@ class Agent:
         kwargs = dict(
             model=self.settings.model,
             max_tokens=16000,
-            system=SYSTEM,
+            system=system_prompt(self.settings),
             tools=TOOLS,
             messages=messages,
             thinking={"type": "adaptive"},

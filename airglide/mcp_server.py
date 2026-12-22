@@ -55,10 +55,10 @@ TOOLS = [
     ("wait", "Wait for something to load.", _obj({"seconds": {"type": "number", "maximum": 15}}, ["seconds"])),
     ("laptop_context", "What is going on on the laptop: open windows, T3 Code projects (with paths and git state) and recent T3 Code threads, recently used files. Call it when a request refers to their projects, recent work or files, instead of hunting on screen.",
      _obj({}, [])),
-    ("t3_start_task", "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first. Use for real code work in a project rather than doing it through the screen.",
+    ("t3_start_task", "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first when confirmations are on. Use for real code work in a project rather than doing it through the screen.",
      _obj({"project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
            "message": {"type": "string", "description": "The task for the coding agent, self-contained"}}, ["project", "message"])),
-    ("t3_send", "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first.",
+    ("t3_send", "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first when confirmations are on.",
      _obj({"thread": {"type": "string", "description": "Thread title or id from laptop_context"},
            "message": {"type": "string"}}, ["thread", "message"])),
 ]
@@ -110,8 +110,10 @@ def make_executor() -> Executor:
         focus_target=focus_target,
         target_info=lambda: ask(lambda a: json.loads(str(a.targetInfo())), None),
     )
-    # Risky keys are confirmed here too; the model is also told to ask first.
-    return Executor(env, confirm_risky=True, max_edge=MAX_EDGE)
+    # With confirmations on, risky keys are confirmed here too (the model is also told to ask
+    # first); with them off, everything is approved without asking.
+    from .config import Settings
+    return Executor(env, confirm_risky=Settings.load().confirm_risky, max_edge=MAX_EDGE)
 
 
 def call(ex: Executor, name: str, args: dict) -> dict:
