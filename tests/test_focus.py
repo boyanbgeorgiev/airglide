@@ -5,8 +5,9 @@ from airglide import actions, desktop, kwin
 from airglide.actions import Env, Executor, ToolError
 
 T3 = {"id": "t3", "app": "com.t3tools.T3Code", "desktopFile": "com.t3tools.T3Code",
-      "title": "toplo v2 / Google Play Developer Age Verification"}
-ZEN = {"id": "zen", "app": "zen", "desktopFile": "zen", "title": "Google Play Console — Zen Browser"}
+      "title": "toplo v2 / Google Play Developer Age Verification", "x": 0, "y": 0, "w": 960, "h": 1080}
+ZEN = {"id": "zen", "app": "zen", "desktopFile": "zen", "title": "Google Play Console — Zen Browser",
+       "x": 960, "y": 0, "w": 960, "h": 1080}
 BAR = {"id": "bar", "app": "airglide", "desktopFile": "", "title": "Airglide"}
 
 
@@ -44,6 +45,54 @@ class FocusTest(unittest.TestCase):
                 mock.patch.object(desktop, "paste_text") as paste, \
                 mock.patch.object(actions.time, "sleep"):
             return ex.do(name, args), paste, env
+
+    def test_t3_in_front_and_no_target_types_into_zen(self):
+        fake = FakeKWin(active=T3)
+        with mock.patch.object(desktop, "default_browser_name", return_value="zen-browser"):
+            out, paste, _ = self.run_with(fake, T3, "type_text", {"text": "play.google.com/console"})
+        self.assertEqual(paste.call_args[0][2]["id"], "zen")
+        self.assertNotIn("t3", [c for c in fake.calls if c == "t3"])
+
+    def test_never_types_switches_or_clicks_into_t3(self):
+        for name, args in [("type_text", {"text": "x", "window": "T3 Code"}),
+                           ("key", {"combo": "Return", "window": "t3code"}),
+                           ("switch_to_app", {"name": "T3 Code"}),
+                           ("open_app", {"name": "T3 Code"}),
+                           ("click", {"x": 100, "y": 100})]:
+            fake = FakeKWin(active=ZEN)
+            with self.assertRaises(ToolError, msg=name) as e, \
+                    mock.patch.object(Executor, "xy", lambda self, x, y: (float(x), float(y))):
+                self.run_with(fake, ZEN, name, args)
+            self.assertIn("T3 Code", str(e.exception))
+            self.assertNotIn("t3", fake.calls)
+
+    def test_click_on_zen_is_fine(self):
+        fake = FakeKWin(active=ZEN)
+        with mock.patch.object(Executor, "xy", lambda self, x, y: (float(x), float(y))):
+            out, _, _ = self.run_with(fake, ZEN, "click", {"x": 1200, "y": 300})
+        self.assertEqual(out, [("text", "OK")])
+
+    def test_find_window_skips_t3_unless_allowed(self):
+        with mock.patch.object(kwin, "windows", return_value=[T3, ZEN]), \
+                mock.patch.object(desktop, "find_app", return_value=None):
+            self.assertIsNone(desktop.find_window("T3 Code"))
+            self.assertEqual(desktop.find_window("T3 Code", allow_protected=True)["id"], "t3")
+
+    def test_open_url_starts_zen_and_activates_it(self):
+        fake = FakeKWin(active=T3)
+        with mock.patch.object(desktop, "default_browser_name", return_value="zen-browser"), \
+                mock.patch.object(desktop.shutil, "which", return_value="/usr/bin/zen-browser"), \
+                mock.patch.object(desktop.subprocess, "Popen") as popen, \
+                mock.patch.object(desktop.time, "sleep"):
+            out, _, _ = self.run_with(fake, None, "open_url", {"url": "play.google.com/console"})
+        self.assertEqual(popen.call_args[0][0], ["/usr/bin/zen-browser", "https://play.google.com/console"])
+        self.assertEqual(fake.active["id"], "zen")
+        self.assertIn("zen", out[0][1])
+
+    def test_normalize_url(self):
+        self.assertEqual(desktop.normalize_url("https://x.com/a"), "https://x.com/a")
+        self.assertEqual(desktop.normalize_url("stampr.bg"), "https://stampr.bg")
+        self.assertTrue(desktop.normalize_url("времето в София").startswith("https://www.google.com/search?q="))
 
     def test_title_match_prefers_browser_over_t3(self):
         with mock.patch.object(kwin, "windows", return_value=[T3, ZEN]), \

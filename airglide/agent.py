@@ -24,14 +24,16 @@ SYSTEM = """You are Airglide, a desktop assistant on the person's Fedora laptop 
 
 How to work:
 - Do the task in their apps rather than explaining how to do it. For a question about something on screen, take a screenshot, answer, and use point_at when showing where something is helps.
-- Prefer open_app, switch_to_app and keyboard shortcuts over hunting with the mouse. After an action whose result matters, take a screenshot to check it before saying it is done.
+- Everything on the web happens in Zen, their browser: open sites and links with open_url (a new Zen tab), then work in that tab.
+- T3 Code is where they talk to you from. Never type, paste, press keys, click or switch to it, even when it is in front. Use t3_start_task / t3_send only when they explicitly ask to give a task to the agent ("направи тази задача и я прати на агента"); otherwise do the task yourself.
+- Prefer open_url, open_app, switch_to_app and keyboard shortcuts over hunting with the mouse. After an action whose result matters, take a screenshot to check it before saying it is done.
 - Requests that are just questions (facts, maths, writing help) need no screenshot; answer directly.
 - The small dark bar titled Airglide near the bottom of a screen is you. Never click or type into it.
 - Typing goes through the clipboard, so any language and symbols work.
-- Keys and text go to the window in front. The "app in front" when a request arrives is just where they were when they spoke (often T3 Code or a terminal they talk from), not where the task is: never type there unless the request is about that app. Bring the app the task is about to the front first (switch_to_app / open_app), or pass window to type_text and key; check that the result names the right app.
+- Keys and text go to the window in front. The window in front when a request arrives is usually T3 Code, where they talk from; "app they last worked in" names their last other window. Bring the app the task is about to the front first (open_url / switch_to_app / open_app), or pass window to type_text and key (window: 'Zen' for anything in the browser); check that the result names the right app.
 - Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.
 - If something blocks you (a login, a captcha, a missing app), stop and say what is needed.
-- For their projects, recent work or files, call laptop_context first. Code changes in a project go to T3 Code (t3_start_task / t3_send) rather than being typed through the screen.
+- For their projects, recent work or files, call laptop_context first.
 - "Earlier:" at the start of a conversation lists recent requests and what was done; use it to understand follow-ups like "and now send it" or "undo that".
 
 Spoken requests arrive while the person is still talking, one phrase at a time:
@@ -54,6 +56,13 @@ def system_prompt(settings) -> str:
 
 CUSTOM_TOOLS = [
     {
+        "name": "open_url",
+        "description": "Open a web address in a new tab of the person's browser (Zen) and bring Zen to the front. Use this for every website or link instead of typing addresses. A bare domain gets https://; plain words become a Google search.",
+        "input_schema": {"type": "object", "properties": {"url": {"type": "string"}},
+                         "required": ["url"], "additionalProperties": False},
+        "strict": True,
+    },
+    {
         "name": "open_app",
         "description": "Start an installed application by name (for example 'Zen', 'kcalc', 'Dolphin', 'Viber', 'калкулатор'). If it is already open, brings its window to the front. Returns which app was started or an error if no app matches.",
         "input_schema": {"type": "object", "properties": {"name": {"type": "string"}},
@@ -75,7 +84,7 @@ CUSTOM_TOOLS = [
     },
     {
         "name": "t3_start_task",
-        "description": "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first when confirmations are on. Use for real code work in a project rather than doing it through the screen.",
+        "description": "Hand a task to the T3 Code agent (the person's coding-agent app) as a new thread in one of its projects. Use ONLY when the person explicitly asks to give the task to the agent / T3 Code (e.g. \"направи тази задача и я прати на агента\"); never for browser or desktop tasks, which you do yourself in Zen.",
         "input_schema": {"type": "object", "properties": {
             "project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
             "message": {"type": "string", "description": "The task for the coding agent, self-contained"}},
@@ -84,7 +93,7 @@ CUSTOM_TOOLS = [
     },
     {
         "name": "t3_send",
-        "description": "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first when confirmations are on.",
+        "description": "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Use ONLY when the person explicitly asks to send something to the agent / that T3 Code thread. This is the only way to put text into T3 Code: never type into its window.",
         "input_schema": {"type": "object", "properties": {
             "thread": {"type": "string", "description": "Thread title or id from laptop_context"},
             "message": {"type": "string"}},
@@ -122,7 +131,7 @@ def request_context(target: dict | None, fresh: bool = False) -> str:
     """The line before each request; a new conversation also gets the recent history."""
     context = f"[{dt.datetime.now():%A %d %B %Y, %H:%M}"
     if target:
-        context += f"; app in front: {target.get('app')} — \"{target.get('title', '')[:80]}\""
+        context += f"; app they last worked in: {target.get('app')} — \"{target.get('title', '')[:80]}\""
     context += "]"
     if fresh:
         from . import history

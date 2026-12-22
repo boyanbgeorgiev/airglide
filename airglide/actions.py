@@ -103,9 +103,22 @@ class Executor:
                 self.check()
                 time.sleep(0.1)
             return [("text", "OK")]
+        if name == "open_url":
+            self.env.status("Отварям в Zen…")
+            w = desktop.open_url(args["url"])
+            if not w:
+                raise ToolError("The browser did not open a window.")
+            time.sleep(0.6)
+            act = kwin.active_window() or w
+            return [("text", f"Opened {desktop.normalize_url(args['url'])} in a new tab of {act.get('app')}: "
+                             f"\"{act.get('title', '')[:80]}\". Take a screenshot to see the page.")]
         if name == "open_app":
+            if desktop.names_protected(args["name"]):
+                raise ToolError(desktop.PROTECTED_MSG)
             return self._open_app(args["name"])
         if name == "switch_to_app":
+            if desktop.names_protected(args["name"]):
+                raise ToolError(desktop.PROTECTED_MSG)
             w = desktop.find_window(args["name"])
             if not w:
                 raise ToolError(f"No open window matches '{args['name']}'.")
@@ -153,6 +166,8 @@ class Executor:
         into = None
         if name in ("type", "type_text", "key", "hold_key"):
             into = self._focus_for_input(args.get("window"))
+        if name in CLICKS or name == "click" or name in ("left_click_drag", "drag"):
+            self._not_on_protected(name, args)
         if name in CLICKS or name == "click":
             if name == "click":
                 btn = {"right": BTN_RIGHT, "middle": BTN_MIDDLE}.get(args.get("button", "left"), BTN_LEFT)
@@ -208,14 +223,33 @@ class Executor:
             return [("text", f"{what} into {into.get('app')} — \"{into.get('title', '')[:80]}\".")]
         return [("text", "OK")]
 
+    def _not_on_protected(self, name: str, args: dict) -> None:
+        """Clicks and drags must not land in T3 Code."""
+        if name in ("left_click_drag",):
+            coord = args.get("start_coordinate")
+        elif name == "drag":
+            coord = (args.get("from_x"), args.get("from_y"))
+        elif name == "click":
+            coord = (args.get("x"), args.get("y"))
+        else:
+            coord = args.get("coordinate")
+        if coord and coord[0] is not None:
+            x, y = self.xy(*coord)
+        else:
+            x, y = kwin.cursor()
+        if desktop.is_protected(desktop.window_at(x, y)):
+            raise ToolError("Not clicked: that point is on T3 Code. " + desktop.PROTECTED_MSG)
+
     def _focus_for_input(self, window: str | None) -> dict:
         """Bring the window that should get keys to the front and check that it is there.
 
         Keys and pasted text go to whatever KWin has active, so nothing is sent until the active
         window is the intended one: the named window, or else the one the person/assistant last
-        worked in (never Airglide's own bar).
+        worked in (never Airglide's own bar, never T3 Code: if that is all there is, the browser).
         """
         if window:
+            if desktop.names_protected(window):
+                raise ToolError("Nothing was typed. " + desktop.PROTECTED_MSG)
             want = desktop.find_window(window)
             if not want:
                 raise ToolError(f"No open window matches '{window}'. Nothing was typed.")
@@ -223,10 +257,19 @@ class Executor:
             time.sleep(0.1)
         else:
             want = self.env.focus_target()
+            if desktop.is_protected(want) or desktop.is_own(want):
+                want = None
+            if not want and desktop.is_protected(kwin.active_window()):
+                want = desktop.browser_window()   # browser tasks belong in Zen, never in T3 Code
+                if not want:
+                    raise ToolError("Nothing was typed: T3 Code is in front. " + desktop.PROTECTED_MSG)
+            if want:
+                kwin.activate(want["id"])
         act = None
         for _ in range(5):
             act = kwin.active_window()
-            if act and not desktop.is_own(act) and (not want or act["id"] == want["id"]):
+            if (act and not desktop.is_own(act) and not desktop.is_protected(act)
+                    and (not want or act["id"] == want["id"])):
                 return act
             if want:
                 kwin.activate(want["id"])

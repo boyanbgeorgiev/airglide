@@ -42,7 +42,7 @@ STATUS_FOR_TOOL = {
     "key": "Натискам клавиш…", "scroll": "Превъртам…", "open_app": "Отварям…", "drag": "Влача…",
     "point_at": "Показвам…", "list_windows": "Гледам прозорците…", "switch_to_app": "Превключвам…",
     "laptop_context": "Гледам какво става на лаптопа…", "t3_start_task": "Пращам към T3 Code…",
-    "t3_send": "Пращам към T3 Code…",
+    "t3_send": "Пращам към T3 Code…", "open_url": "Отварям в Zen…",
 }
 
 

@@ -227,11 +227,17 @@ def find_app(query: str) -> App | None:
     return best
 
 
+_browser_name: list = []
+
+
 def default_browser_name() -> str | None:
+    if _browser_name:
+        return _browser_name[0]
     try:
         out = subprocess.run(["xdg-settings", "get", "default-web-browser"], capture_output=True,
                              text=True, timeout=3).stdout.strip()
-        return out.removesuffix(".desktop") or None
+        _browser_name.append(out.removesuffix(".desktop") or None)
+        return _browser_name[0]
     except Exception:
         return None
 
@@ -258,11 +264,93 @@ CHATTY_TITLES = {"com.t3tools.t3code", "t3code", "t3 code", "konsole", "org.kde.
                  "foot", "org.gnome.ptyxis", "code", "code-oss", "cursor", "kate", "org.kde.kate"}
 
 
-def find_window(query: str) -> dict | None:
+# Apps the assistant never works in through the screen: the person talks to Airglide from
+# T3 Code, and its chat box must never get typed text, pasted URLs or clicks. Work goes to
+# T3 Code only through its own tools (t3_start_task / t3_send).
+PROTECTED = {"com.t3tools.t3code", "t3code", "t3 code", "t3-code"}
+PROTECTED_MSG = ("T3 Code is off-limits for screen work (no typing, keys, clicks or switching to it). "
+                 "Do browser tasks in Zen (open_url, or switch_to_app 'Zen'); hand work to T3 Code only "
+                 "with t3_start_task / t3_send, and only when the person explicitly asks for that.")
+
+
+def is_protected(w: dict | None) -> bool:
+    if not w:
+        return False
+    keys = {(w.get("app") or "").lower(), (w.get("desktopFile") or "").lower()}
+    return any(k in PROTECTED or k.endswith(".t3code") for k in keys if k)
+
+
+def names_protected(query: str) -> bool:
+    return re.sub(r"[\W_]", "", (query or "").lower()) in {"t3code", "t3", "comt3toolst3code"}
+
+
+def is_browser(w: dict | None) -> bool:
+    if not w:
+        return False
+    keys = {(w.get("app") or "").lower(), (w.get("desktopFile") or "").lower()}
+    return any(k in BROWSERS or k.endswith("-browser") or k.split(".")[-1] in BROWSERS for k in keys if k)
+
+
+def browser_window() -> dict | None:
+    """The topmost window of the default browser (Zen), or else of any browser."""
+    want = _norm((default_browser_name() or "zen").split("-")[0])
+    wins = [w for w in kwin.windows() if not is_own(w) and is_browser(w)]
+    for w in wins:
+        if want and want in _norm((w.get("app") or "") + " " + (w.get("desktopFile") or "")):
+            return w
+    return wins[0] if wins else None
+
+
+def window_at(x: float, y: float) -> dict | None:
+    """The topmost visible window under a desktop point."""
+    for w in kwin.windows():   # topmost first
+        if w.get("minimized"):
+            continue
+        if w["x"] <= x < w["x"] + w["w"] and w["y"] <= y < w["y"] + w["h"]:
+            return w
+    return None
+
+
+def normalize_url(url: str) -> str:
+    url = (url or "").strip()
+    if re.match(r"^[a-z][a-z0-9+.-]*:", url, re.I):
+        return url
+    if re.match(r"^[\w.-]+\.[a-z]{2,}(:\d+)?(/.*)?$", url, re.I) or url.startswith("localhost"):
+        return "https://" + url
+    from urllib.parse import quote_plus
+    return "https://www.google.com/search?q=" + quote_plus(url)
+
+
+def open_url(url: str, timeout: float = 6.0) -> dict | None:
+    """Open an address in a new tab of the default browser (Zen) and bring it to the front."""
+    url = normalize_url(url)
+    browser = default_browser_name() or "zen-browser"
+    exe = shutil.which(browser) or shutil.which("zen-browser")
+    if exe:
+        cmd = [exe, url]
+    elif shutil.which("gtk-launch"):
+        cmd = ["gtk-launch", browser, url]
+    else:
+        cmd = ["xdg-open", url]
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    end = time.time() + timeout
+    w = None
+    while time.time() < end:
+        time.sleep(0.4)
+        w = browser_window()
+        if w:
+            break
+    if w:
+        kwin.activate(w["id"])
+    return w
+
+
+def find_window(query: str, allow_protected: bool = False) -> dict | None:
     """The window for an app name, or else for a part of a window title.
 
     The app name wins over titles. Among title matches browsers come first and apps whose
-    titles are free text (chat and terminal apps, editors) last.
+    titles are free text (chat and terminal apps, editors) last. T3 Code is left out unless
+    allow_protected.
     """
     q = _norm(ALIASES.get(_norm(query), query))
     app = find_app(query)
@@ -272,7 +360,7 @@ def find_window(query: str) -> dict | None:
                     _norm(app.id.removesuffix(".desktop").split(".")[-1])}
     by_app, by_title = [], []
     for w in kwin.windows():   # topmost first
-        if is_own(w):
+        if is_own(w) or (is_protected(w) and not allow_protected):
             continue
         keys = {_norm(w.get("app") or ""), _norm(w.get("desktopFile") or ""),
                 _norm((w.get("desktopFile") or "").split(".")[-1])}

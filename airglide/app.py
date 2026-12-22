@@ -27,7 +27,7 @@ BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
 BAR_WIDTH = 540
 BAR_TOP = 60          # default distance from the top of the screen: below the title bars
-TEXT_MAX_H = 300      # the text area grows up to this, then scrolls
+TEXT_MAX_SHARE = 0.55   # the text area grows up to this share of the screen height, then scrolls
 QT_META, QT_ALT, QT_SPACE = 0x10000000, 0x08000000, 0x20
 # action -> (name, keys, earlier default keys that get moved to the new ones)
 SHORTCUTS = {"toggle": ("Show or hide Airglide", [QT_META | QT_ALT | ord("G")], []),
@@ -92,6 +92,7 @@ class Bar(QWidget):
     menu_clicked = Signal()
     answered = Signal(bool)
     dragged = Signal()
+    hovered = Signal(bool)
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -108,7 +109,8 @@ class Bar(QWidget):
         self.reply.setWordWrap(True)
         self.reply.setTextFormat(Qt.RichText)
         self.reply.setAlignment(Qt.AlignLeft | Qt.AlignTop)
-        self.reply.setToolTip("Влачи, за да преместиш лентата")
+        # Wheel and drag pass through the text to the scroll area and the bar.
+        self.reply.setAttribute(Qt.WA_TransparentForMouseEvents)
         self.reply.setStyleSheet("background:transparent; padding:1px 4px;")
         self.scroll = QScrollArea()
         self.scroll.setWidget(self.reply)
@@ -117,8 +119,9 @@ class Bar(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.scroll.setStyleSheet(
             "QScrollArea, QScrollArea > QWidget > QWidget {background:transparent}"
-            "QScrollBar:vertical{background:transparent;width:6px;margin:0}"
-            "QScrollBar::handle:vertical{background:rgba(255,255,255,70);border-radius:3px;min-height:24px}"
+            "QScrollBar:vertical{background:rgba(255,255,255,18);width:9px;margin:0;border-radius:4px}"
+            "QScrollBar::handle:vertical{background:rgba(255,255,255,120);border-radius:4px;min-height:28px}"
+            "QScrollBar::handle:vertical:hover{background:rgba(255,255,255,190)}"
             "QScrollBar::add-line, QScrollBar::sub-line{height:0}"
             "QScrollBar::add-page, QScrollBar::sub-page{background:transparent}")
         self.scroll.viewport().setAutoFillBackground(False)
@@ -194,6 +197,14 @@ class Bar(QWidget):
             return
         super().mousePressEvent(e)
 
+    def enterEvent(self, e):
+        self.hovered.emit(True)
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        self.hovered.emit(False)
+        super().leaveEvent(e)
+
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
             if self.busy or self.listening:
@@ -211,12 +222,17 @@ class Bar(QWidget):
         html = "".join(
             f'<div style="color:{color}; font-size:13px; margin-bottom:3px">{_wrappable(text)}</div>'
             for text, color in lines if text)
+        bar = self.scroll.verticalScrollBar()
+        at_end = bar.value() >= bar.maximum() - 4
         self.reply.setText(html)
         self.scroll.setVisible(bool(html))
         self.fit()
-        bar = self.scroll.verticalScrollBar()
-        # Live text grows at the end: keep the end in view. A new answer starts at the top.
-        QTimer.singleShot(0, lambda: bar.setValue(bar.maximum() if follow_end else 0))
+        # Live text grows at the end: keep the end in view, unless they scrolled up to read.
+        # A new answer starts at the top.
+        if follow_end and at_end:
+            QTimer.singleShot(0, lambda: bar.setValue(bar.maximum()))
+        elif not follow_end:
+            QTimer.singleShot(0, lambda: bar.setValue(0))
 
     def fit(self):
         """Size the bar to its contents for its fixed width, so nothing is squeezed together.
@@ -228,8 +244,10 @@ class Bar(QWidget):
         m = lay.contentsMargins()
         inner = BAR_WIDTH - m.left() - m.right()
         if self.scroll.isVisibleTo(self):
-            need = self.reply.heightForWidth(inner - 8)   # 8: room for the scroll bar
-            self.scroll.setFixedHeight(max(18, min(need + 2, TEXT_MAX_H)))
+            need = self.reply.heightForWidth(inner - 10)   # 10: room for the scroll bar
+            screen = self.screen() or QGuiApplication.primaryScreen()
+            most = int(screen.availableGeometry().height() * TEXT_MAX_SHARE) if screen else 500
+            self.scroll.setFixedHeight(max(18, min(need + 2, most)))
         lay.invalidate()
         lay.activate()
         h = lay.totalHeightForWidth(BAR_WIDTH) if lay.hasHeightForWidth() else lay.totalSizeHint().height()
@@ -723,6 +741,7 @@ class Airglide(QObject):
         self.bar.menu_clicked.connect(lambda: self.menu.popup(self.bar.mapToGlobal(self.bar.gear.geometry().bottomLeft())))
         self.bar.answered.connect(self._on_answered)
         self.bar.dragged.connect(self._on_dragged)
+        self.bar.hovered.connect(self._on_hover)
 
         self.anim = QTimer(self)
         self.anim.timeout.connect(self.bar.update)
@@ -836,13 +855,18 @@ class Airglide(QObject):
         if self.bar.isVisible():
             self._place(activate=False)
 
+    @staticmethod
+    def _workable(w: dict | None) -> bool:
+        """A window the assistant may type into: not this bar, not T3 Code (they talk from there)."""
+        return bool(w) and not desktop.is_own(w) and not desktop.is_protected(w)
+
     def _on_activated(self, w: dict):
-        if w and not desktop.is_own(w):
+        if self._workable(w):
             self.target = w
 
     def _remember_target(self):
         w = _safe(kwin.active_window)
-        if w and not desktop.is_own(w):
+        if self._workable(w):
             self.target = w
 
     def _set_passive(self, passive: bool):
@@ -882,8 +906,20 @@ class Airglide(QObject):
         else:
             self.show_bar()
 
+    def _on_hover(self, inside: bool):
+        """Reading or scrolling: stay. Leaving: hide a little later."""
+        if inside:
+            self._hide_pending = self.autohide.isActive() or getattr(self, "_hide_pending", False)
+            self.autohide.stop()
+        elif getattr(self, "_hide_pending", False):
+            self._hide_pending = False
+            self.autohide.start(3000)
+
     def _maybe_hide(self):
         if self.bar.busy or self.bar.listening or self.working or self.bar.question_box.isVisible():
+            return
+        if self.bar.underMouse():
+            self._hide_pending = True   # hide once the pointer leaves
             return
         if self.bar.edit.hasFocus() and self.bar.isActiveWindow() and (self.bar.edit.text() or not self.voice):
             return   # they are typing
@@ -1306,9 +1342,11 @@ class Airglide(QObject):
     def _focus_target(self) -> dict | None:
         """Make sure keys go to the person's app, not to this bar."""
         active = _safe(kwin.active_window)
-        if active and not desktop.is_own(active):
+        if self._workable(active):
             self.target = active
             return active
+        if not self._workable(self.target):
+            self.target = _safe(desktop.browser_window)
         if self.target:
             _safe(kwin.activate, self.target["id"])
             time.sleep(0.15)
@@ -1324,10 +1362,10 @@ class Airglide(QObject):
                 if not self._confirm(f"Да {what}?" if bg else f"OK to {what}?"):
                     return "Добре, не го правя." if bg else "OK, I won't."
             if step.do == "open":
-                w = desktop.find_window(step.arg)
+                w = desktop.find_window(step.arg, allow_protected=True)
                 if w:
                     kwin.activate(w["id"])
-                    self.target = w
+                    self.target = w if self._workable(w) else self.target
                     continue
                 app = desktop.find_app(step.arg)
                 if not app:
@@ -1337,15 +1375,15 @@ class Airglide(QObject):
                 w = desktop.wait_for_window(step.arg, timeout=8) or desktop.wait_for_window(app.name, 2)
                 if w:
                     kwin.activate(w["id"])
-                    self.target = w
+                    self.target = w if self._workable(w) else self.target
             elif step.do == "wait_app":
                 w = desktop.wait_for_window(step.arg, timeout=8)
                 if w:
                     kwin.activate(w["id"])
-                    self.target = w
+                    self.target = w if self._workable(w) else self.target
                     time.sleep(0.6)
             elif step.do == "switch":
-                w = desktop.find_window(step.arg)
+                w = desktop.find_window(step.arg, allow_protected=True)
                 if not w:
                     app = desktop.find_app(step.arg)
                     if not app:
@@ -1354,7 +1392,7 @@ class Airglide(QObject):
                     w = desktop.wait_for_window(step.arg, timeout=8)
                 if w:
                     kwin.activate(w["id"])
-                    self.target = w
+                    self.target = w if self._workable(w) else self.target
             elif step.do == "key":
                 self._focus_target()
                 self.vin.press(step.arg)
@@ -1389,8 +1427,8 @@ class Airglide(QObject):
         self._show_passive()
         if self.settings.speak_replies and not self.bar.listening:
             self.speaker.say(text)
-        if self.voice:   # they are not looking at the bar: show the answer briefly, then get out of the way
-            self.autohide.start(max(3500, min(12000, len(text) * 60)))
+        if self.voice:   # they may not be looking at the bar: show the answer for a while, then get out of the way
+            self.autohide.start(max(5000, min(30000, len(text) * 70)))
         else:
             self.autohide.start(max(8000, min(30000, len(text) * 90)))
 
