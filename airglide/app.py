@@ -780,7 +780,7 @@ class Airglide(QObject):
         kwin.on_command("quit", lambda: b.command.emit("quit"))
         kwin.app_handlers.update(status=b.status.emit, confirm=self._confirm, point=b.point.emit,
                                  focus_target=self._focus_target, target_info=lambda: self.target,
-                                 dictation=self._dictation_state)
+                                 dictation=self._dictation_state, request_id=lambda: self.cur_id)
         kwin.export_app()
         self.shortcuts_ok = _safe(kwin.register_shortcuts, SHORTCUTS, lambda a: b.shortcut.emit(a)) or {}
         # Always know the window they (or the assistant) last worked in: keys go there, never
@@ -1299,7 +1299,7 @@ class Airglide(QObject):
             env = Env(vin=self.vin, desktop_w=self.desktop_w, desktop_h=self.desktop_h,
                       status=self.bridge.status.emit, confirm=self._confirm,
                       point=self.bridge.point.emit, focus_target=self._focus_target,
-                      target_info=lambda: self.target, dictation=self._dictation_state)
+                      target_info=lambda: self.target, dictation=self._dictation_state, request_id=lambda: self.cur_id)
             self.agent = Agent(self.settings, key, env)
         self.agent.settings = self.settings
         return self.agent.run(text)
@@ -1376,6 +1376,15 @@ class Airglide(QObject):
 
     def _run_plan(self, plan: commands.Plan, bg: bool) -> str:
         replies = [plan.reply] if plan.reply else []
+        named_t3 = None   # "отвори T3 Code и напиши…": they named it, so keys go there
+
+        def aim():
+            if named_t3:
+                _safe(kwin.activate, named_t3["id"])
+                time.sleep(0.15)
+                return named_t3
+            return self._focus_target()
+
         for step in plan.steps:
             if self.cancel.is_set():
                 return "Спрях."
@@ -1388,6 +1397,7 @@ class Airglide(QObject):
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
+                    named_t3 = w if desktop.is_protected(w) else None
                     continue
                 app = desktop.find_app(step.arg)
                 if not app:
@@ -1398,11 +1408,13 @@ class Airglide(QObject):
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
+                    named_t3 = w if desktop.is_protected(w) else None
             elif step.do == "wait_app":
                 w = desktop.wait_for_window(step.arg, timeout=8)
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
+                    named_t3 = w if desktop.is_protected(w) else None
                     time.sleep(0.6)
             elif step.do == "switch":
                 w = desktop.find_window(step.arg, allow_protected=True)
@@ -1415,21 +1427,22 @@ class Airglide(QObject):
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
+                    named_t3 = w if desktop.is_protected(w) else None
             elif step.do == "key":
-                self._focus_target()
+                aim()
                 self.vin.press(step.arg)
                 time.sleep(0.05)
             elif step.do == "type":
-                target = self._focus_target()
+                target = aim()
                 desktop.paste_text(self.vin, step.arg, target)
             elif step.do == "scroll":
-                target = self._focus_target()
+                target = aim()
                 x = y = None
                 if target:
                     x, y = target["x"] + target["w"] / 2, target["y"] + target["h"] / 2
                 self.vin.scroll(step.arg, 5, x, y)
             elif step.do == "window":
-                target = self._focus_target()
+                target = aim()
                 if not target:
                     return "Няма прозорец отпред." if bg else "There's no window in front."
                 if step.arg == "close":

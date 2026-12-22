@@ -61,7 +61,7 @@ TOOLS = [
     ("t3_start_task", "Hand a task to the T3 Code agent (the person's coding-agent app) as a new thread in one of its projects. Use ONLY when the person explicitly asks to give the task to the agent / T3 Code (e.g. \"направи тази задача и я прати на агента\"); never for browser or desktop tasks, which you do yourself in Zen.",
      _obj({"project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
            "message": {"type": "string", "description": "The task for the coding agent, self-contained"}}, ["project", "message"])),
-    ("t3_send", "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Use ONLY when the person explicitly asks to send something to the agent / that T3 Code thread. This is the only way to put text into T3 Code: never type into its window.",
+    ("t3_send", "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Use ONLY when the person explicitly asks to send something to the agent / that T3 Code thread. Simpler and safer than typing into its window for sending a message.",
      _obj({"thread": {"type": "string", "description": "Thread title or id from laptop_context"},
            "message": {"type": "string"}}, ["thread", "message"])),
 ]
@@ -113,6 +113,7 @@ def make_executor() -> Executor:
         focus_target=focus_target,
         target_info=lambda: ask(lambda a: json.loads(str(a.targetInfo())), None),
         dictation=lambda: ask(lambda a: json.loads(str(a.dictationState())), None),
+        request_id=lambda: ask(lambda a: int(a.requestId()), None),
     )
     # With confirmations on, risky keys are confirmed here too (the model is also told to ask
     # first); with them off, everything is approved without asking.

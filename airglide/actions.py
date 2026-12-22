@@ -38,6 +38,7 @@ class Env:
     # The dictation of the request being worked on: {"active", "phrases", "quiet", "recognising",
     # "unread", "pause"}, or None when there is none to wait for.
     dictation: Callable[[], dict | None] | None = None
+    request_id: Callable[[], object] | None = None   # changes with each new request
 
 
 # Computer toolset member names -> the same action under the Claude Code (MCP) names.
@@ -62,6 +63,7 @@ class Executor:
         self.cancel = threading.Event()
         self.confirmed = False   # one approval covers the rest of the request
         self.typed = False   # text typed and not yet sent with Enter (in the same app)
+        self.t3_for = _NONE  # the request in which T3 Code was named, so it may be worked in
 
     # ------------------------------------------------------------ helpers
     def check(self) -> None:
@@ -156,6 +158,7 @@ class Executor:
                 time.sleep(0.1)
             return [("text", "OK")]
         if name == "open_url":
+            self.t3_for = _NONE
             self.env.status("Отварям в Zen…")
             w = desktop.open_url(args["url"])
             if not w:
@@ -164,13 +167,13 @@ class Executor:
             act = kwin.active_window() or w
             return [("text", f"Opened {desktop.normalize_url(args['url'])} in a new tab of {act.get('app')}: "
                              f"\"{act.get('title', '')[:80]}\". Take a screenshot to see the page.")]
+        if name in ("open_app", "switch_to_app") and desktop.names_protected(args["name"]):
+            return self._to_t3(args["name"])
         if name == "open_app":
-            if desktop.names_protected(args["name"]):
-                raise ToolError(desktop.PROTECTED_MSG)
+            self.t3_for = _NONE
             return self._open_app(args["name"])
         if name == "switch_to_app":
-            if desktop.names_protected(args["name"]):
-                raise ToolError(desktop.PROTECTED_MSG)
+            self.t3_for = _NONE
             w = desktop.find_window(args["name"])
             if not w:
                 raise ToolError(f"No open window matches '{args['name']}'.")
@@ -296,7 +299,7 @@ class Executor:
             x, y = self.xy(*coord)
         else:
             x, y = kwin.cursor()
-        if desktop.is_protected(desktop.window_at(x, y)):
+        if desktop.is_protected(desktop.window_at(x, y)) and not self._t3_ok():
             raise ToolError("Not clicked: that point is on T3 Code. " + desktop.PROTECTED_MSG)
 
     def _focus_for_input(self, window: str | None) -> dict:
@@ -307,13 +310,15 @@ class Executor:
         worked in (never Airglide's own bar, never T3 Code: if that is all there is, the browser).
         """
         if window:
-            if desktop.names_protected(window):
-                raise ToolError("Nothing was typed. " + desktop.PROTECTED_MSG)
-            want = desktop.find_window(window)
+            named_t3 = desktop.names_protected(window)
+            want = desktop.find_window(window, allow_protected=named_t3)
             if not want:
                 raise ToolError(f"No open window matches '{window}'. Nothing was typed.")
+            self.t3_for = self._request() if named_t3 else _NONE
             kwin.activate(want["id"])
             time.sleep(0.1)
+        elif self._t3_ok() and desktop.is_protected(kwin.active_window()):
+            want = kwin.active_window()   # they asked for T3 Code and it is in front
         else:
             want = self.env.focus_target()
             if desktop.is_protected(want) or desktop.is_own(want):
@@ -327,7 +332,8 @@ class Executor:
         act = None
         for _ in range(5):
             act = kwin.active_window()
-            if (act and not desktop.is_own(act) and not desktop.is_protected(act)
+            if (act and not desktop.is_own(act)
+                    and (not desktop.is_protected(act) or (desktop.is_protected(want) and self._t3_ok()))
                     and (not want or act["id"] == want["id"])):
                 return act
             if want:
@@ -337,6 +343,22 @@ class Executor:
         aim = f"{want.get('app')} (\"{want.get('title', '')[:60]}\")" if want else "the right window"
         raise ToolError(f"Nothing was typed: {front} is in front instead of {aim}. "
                         "Bring the right window to the front (switch_to_app) or pass window.")
+
+    def _request(self):
+        return _safe_call(self.env.request_id) if self.env.request_id else None
+
+    def _t3_ok(self) -> bool:
+        """T3 Code was named in this request, so working in it is what they asked for."""
+        return self.t3_for is not _NONE and self.t3_for == self._request()
+
+    def _to_t3(self, name: str) -> list:
+        w = desktop.find_window(name, allow_protected=True)
+        if not w:
+            return self._open_app(name)
+        kwin.activate(w["id"])
+        self.t3_for = self._request()
+        return [("text", f"Switched to {w.get('app')}: \"{w['title']}\". Keys and clicks may go to T3 Code "
+                         "for the rest of this request.")]
 
     def _open_app(self, name: str) -> list:
         self.env.status(f"Отварям {name}…")
@@ -351,7 +373,12 @@ class Executor:
         w = desktop.wait_for_window(app.name, timeout=10) or desktop.wait_for_window(name, 2)
         if w:
             kwin.activate(w["id"])
+            if desktop.is_protected(w):
+                self.t3_for = self._request()
         return [("text", f"Started {app.name}." + ("" if w else " Its window has not appeared yet."))]
+
+
+_NONE = object()
 
 
 def _safe_call(fn):

@@ -264,13 +264,14 @@ CHATTY_TITLES = {"com.t3tools.t3code", "t3code", "t3 code", "konsole", "org.kde.
                  "foot", "org.gnome.ptyxis", "code", "code-oss", "cursor", "kate", "org.kde.kate"}
 
 
-# Apps the assistant never works in through the screen: the person talks to Airglide from
-# T3 Code, and its chat box must never get typed text, pasted URLs or clicks. Work goes to
-# T3 Code only through its own tools (t3_start_task / t3_send).
+# The person talks to Airglide from T3 Code, so it is usually in front: it never gets typed
+# text, keys or clicks by default. The assistant works there only after naming it
+# (switch_to_app / open_app 'T3 Code' or window 'T3 Code'), for the rest of that request.
 PROTECTED = {"com.t3tools.t3code", "t3code", "t3 code", "t3-code"}
-PROTECTED_MSG = ("T3 Code is off-limits for screen work (no typing, keys, clicks or switching to it). "
-                 "Do browser tasks in Zen (open_url, or switch_to_app 'Zen'); hand work to T3 Code only "
-                 "with t3_start_task / t3_send, and only when the person explicitly asks for that.")
+PROTECTED_MSG = ("T3 Code is where the person talks to you from, so it is only used when named: "
+                 "nothing was done there. If they explicitly asked for something in T3 Code, first call "
+                 "switch_to_app 'T3 Code' (or pass window 'T3 Code'); otherwise do the task in its own app "
+                 "(anything on the web in Zen).")
 
 
 def is_protected(w: dict | None) -> bool:

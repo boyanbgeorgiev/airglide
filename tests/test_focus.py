@@ -53,18 +53,39 @@ class FocusTest(unittest.TestCase):
         self.assertEqual(paste.call_args[0][2]["id"], "zen")
         self.assertNotIn("t3", [c for c in fake.calls if c == "t3"])
 
-    def test_never_types_switches_or_clicks_into_t3(self):
-        for name, args in [("type_text", {"text": "x", "window": "T3 Code"}),
-                           ("key", {"combo": "Return", "window": "t3code"}),
-                           ("switch_to_app", {"name": "T3 Code"}),
-                           ("open_app", {"name": "T3 Code"}),
-                           ("click", {"x": 100, "y": 100})]:
+    def test_no_click_into_t3_by_accident(self):
+        fake = FakeKWin(active=T3)
+        with self.assertRaises(ToolError) as e, \
+                mock.patch.object(Executor, "xy", lambda self, x, y: (float(x), float(y))):
+            self.run_with(fake, ZEN, "click", {"x": 100, "y": 100})
+        self.assertIn("T3 Code", str(e.exception))
+
+    def test_t3_when_asked_for(self):
+        req = [1]
+        for name, args in [("switch_to_app", {"name": "T3 Code"}), ("open_app", {"name": "t3code"}),
+                           ("type_text", {"text": "x", "window": "T3 Code"})]:
             fake = FakeKWin(active=ZEN)
-            with self.assertRaises(ToolError, msg=name) as e, \
+            ex, env = executor(fake, ZEN)
+            env.request_id = lambda: req[0]
+            with mock.patch.multiple(kwin, windows=fake.windows, active_window=fake.active_window,
+                                     activate=fake.activate), \
+                    mock.patch.object(desktop, "find_app", return_value=None), \
+                    mock.patch.object(desktop, "paste_text") as paste, \
+                    mock.patch.object(actions.time, "sleep"), \
                     mock.patch.object(Executor, "xy", lambda self, x, y: (float(x), float(y))):
-                self.run_with(fake, ZEN, name, args)
-            self.assertIn("T3 Code", str(e.exception))
-            self.assertNotIn("t3", fake.calls)
+                ex.do(name, args)
+                self.assertEqual(fake.active["id"], "t3", name)
+                # in the same request: typing without window and clicking stay in T3 Code
+                ex.do("type_text", {"text": "здравей"})
+                self.assertEqual(paste.call_args[0][2]["id"], "t3")
+                ex.do("click", {"x": 100, "y": 100})
+                # a new request: T3 Code is off again, text goes to the last other window
+                req[0] += 1
+                ex.do("type_text", {"text": "y"})
+                self.assertEqual(paste.call_args[0][2]["id"], "zen")
+                fake.active = T3
+                with self.assertRaises(ToolError):
+                    ex.do("click", {"x": 100, "y": 100})
 
     def test_click_on_zen_is_fine(self):
         fake = FakeKWin(active=ZEN)
