@@ -28,11 +28,35 @@ NOTHING_HEARD = 8.0     # stop when nobody has spoken this long after the start
 GROQ_RPM = 9            # requests a minute per Groq model (its free tier allows 10)
 # Whisper follows the style of its prompt: mixed text keeps English words in Latin letters
 # while the language stays Bulgarian (tested: without a fixed language it hears Bulgarian as English).
-MIXED_STYLE = "Отвори Visual Studio Code, пусни npm run dev в терминала и commit-ни промените в GitHub."
+# Whisper copies the style and spelling of its prompt: conversational Bulgarian with the
+# commands they use most, English names in Latin letters, Bulgarian spelling (акаунт, not аккаунт).
+MIXED_STYLE = ("Добре, Airglide, скролни надолу, още малко нагоре. Отвори Zen и T3 Code, смени таба "
+               "и commit-ни промените в GitHub.")
 BYTES_PER_SEC = RATE * 2
 
 HALLUCINATIONS = re.compile(
     r"(?i)\W*(thank you|thanks for watching|субтитри.*|абонирайте се.*|благодаря за гледането.*)?\W*")
+# Sentences Whisper invents from video subtitles; removed wherever they appear in a phrase.
+INVENTED = re.compile(
+    r"(?i)(благодаря( ви)?( много)?,? (за гледането|за вниманието|че гледахте|че ни гледахте)[^.!?]*[.!?]?"
+    r"|спасибо за просмотр[^.!?]*[.!?]?|thanks? (you )?for watching[^.!?]*[.!?]?"
+    r"|абонирайте се[^.!?]*[.!?]?|подпишитесь на канал[^.!?]*[.!?]?"
+    r"|(редактор |автор )?субтитр(и|ов|ы)[^.!?]*[.!?]?|продолжение следует[^.!?]*[.!?]?)\s*")
+
+# Russian instead of Bulgarian: letters Bulgarian does not have, and common Russian-only words.
+RUSSIAN_WORDS = re.compile(
+    r"(?i)(?<!\w)(что|это|чтобы|в основном|игнорируем|пожалуйста|сейчас|только|нужно|можно|если|"
+    r"который|которые|очень|хорошо|тоже|здесь|есть|спасибо|аккаунт\w*|конечно|"
+    r"потом|теперь|просто так|ладно|сделай|открой|посмотри|вообще)(?!\w)")
+# Said before a phrase when the first try came out Russian: plainly Bulgarian, with Bulgarian-only
+# words and articles, so Whisper stays in Bulgarian.
+BULGARIAN_ANCHOR = ("Това е разговор на български. Добре, искам да ми отвориш акаунта и да скролнеш надолу. "
+                    "Ще го направя сега, няма проблем.")
+
+
+def russian_score(text: str) -> int:
+    """How Russian a Bulgarian transcript looks (0 = not at all)."""
+    return len(re.findall(r"[ыэёЫЭЁ]", text or "")) * 2 + len(RUSSIAN_WORDS.findall(text or ""))
 
 
 def _wav(pcm: bytes) -> bytes:
@@ -46,7 +70,7 @@ def _wav(pcm: bytes) -> bytes:
 
 
 def _clean(text: str) -> str:
-    text = (text or "").strip()
+    text = INVENTED.sub("", (text or "")).strip()
     return "" if HALLUCINATIONS.fullmatch(text) else text
 
 
@@ -64,6 +88,8 @@ class GroqTranscriber:
         self.language = language
         self._calls: dict[str, list[float]] = {m: [] for m in self.models}
         self._blocked: dict[str, float] = {}    # model -> until when Groq said no
+        self.last_model = ""
+        self.left: dict[str, int] = {}          # model -> requests left today (Groq's header)
         self._lock = threading.Lock()
         self._http = httpx.Client(timeout=httpx.Timeout(20.0, connect=5.0),
                                   headers={"Authorization": f"Bearer {api_key}"})
@@ -114,6 +140,11 @@ class GroqTranscriber:
                 last_error = RuntimeError("Groq лимитът е изчерпан за момента")
                 continue
             r.raise_for_status()
+            self.last_model = model
+            try:
+                self.left[model] = int(r.headers.get("x-ratelimit-remaining-requests", ""))
+            except ValueError:
+                pass
             return (r.json().get("text") or "").strip()
         raise last_error or RuntimeError("Groq не отговори")
 
@@ -128,6 +159,7 @@ class Listener:
         self.corrections: dict[str, str] = {}   # Whisper's usual mistakes for their voice -> fixes
         self.voice_check = None     # voice.VoiceCheck: skip phrases that aren't their voice
         self.save_to = None         # path for the last dictation's audio (spoken parts only)
+        self.engine = ""            # what recognised the last phrase: "groq:<model>" or "local:<size>"
         self.last_voice = 0.0       # when speech was last heard (time.time())
         self.mid_phrase = False     # speech recorded but not yet cut into a phrase
         self._put = self._done = 0  # phrases cut / phrases recognised (or skipped)
@@ -158,6 +190,7 @@ class Listener:
             condition_on_previous_text=False,
             initial_prompt=(prompt[-200:] if prompt else
                             "Airglide, отвори, затвори, нов таб, open, close, new tab, Zen, Viber."),
+            hotwords=(self.vocabulary[:200] or None),
         )
         return " ".join(s.text.strip() for s in segments).strip()
 
@@ -168,19 +201,27 @@ class Listener:
             parts.append(MIXED_STYLE)
         if self.vocabulary:
             parts.append(self.vocabulary[:200])
-        if before:
+        if before and not russian_score(before[-160:]):   # Russian earlier would pull this one to Russian too
             parts.append(before[-160:])
         return " ".join(parts)
 
     def transcribe(self, pcm: bytes, prompt: str = "") -> str:
         text = None
+        self.engine = ""
         if self.cloud:
             try:
                 text = self.cloud(pcm, self._prompt(prompt))
+                if self.language == "bg" and russian_score(text):
+                    # Came out Russian: once more, with a plainly Bulgarian lead-in; keep the better one.
+                    again = self.cloud(pcm, BULGARIAN_ANCHOR + " " + self.vocabulary[:120])
+                    if russian_score(again) < russian_score(text):
+                        text = again
+                self.engine = "groq:" + getattr(self.cloud, "last_model", "")
             except Exception as e:
                 self.cloud_error = str(e) or type(e).__name__
         if text is None:
             text = self._local(pcm, prompt)
+            self.engine = "local:" + str(self.model_size)
         text = _clean(text)
         if text and self.corrections:
             from .voice import apply

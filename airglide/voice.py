@@ -166,11 +166,29 @@ def accuracy(expected: str, heard: str) -> float:
     return difflib.SequenceMatcher(None, e, h, autojunk=False).ratio() if e else 0.0
 
 
+# Mistakes seen on their dictations: written to the corrections file the first time, so
+# they can be edited or removed in "Настрой гласа ми…".
+DEFAULT_CORRECTIONS = {
+    "Недобе": "надолу", "Недоби": "надолу", "Дадол": "надолу", "Дадолу": "надолу",
+    "на дол": "надолу", "Нагорье": "нагоре",
+    "SetupR Glide": "Set Up Airglide", "Setup Glide": "Set Up Airglide", "Setup R Glide": "Set Up Airglide",
+    "Air Glide": "Airglide", "Airglade": "Airglide", "Еър глайд": "Airglide", "Ейр глайд": "Airglide",
+    "Еърглайд": "Airglide", "Ейрглайд": "Airglide", "Skydive": "Airglide", "Скайдайв": "Airglide",
+    "Stumper": "StampR", "Stamper": "StampR", "Стампър": "StampR", "Стампер": "StampR",
+    "Т3 Code": "T3 Code", "Т3": "T3", "Ти три код": "T3 Code", "T3 Код": "T3 Code",
+    "аккаунт": "акаунт", "аккаунта": "акаунта", "аккаунтът": "акаунтът", "аккаунти": "акаунти",
+    "скрони": "скролни", "скромнеш": "скролнеш", "скръвам": "скролвам", "скрол ни": "скролни",
+    "нов тапа": "нов таб", "таповете": "табовете",
+}
+
+
 def load_corrections() -> dict[str, str]:
+    if not CORRECTIONS_FILE.exists():
+        save_corrections(DEFAULT_CORRECTIONS)
     try:
         return dict(json.loads(CORRECTIONS_FILE.read_text()))
     except (OSError, ValueError):
-        return {}
+        return dict(DEFAULT_CORRECTIONS)
 
 
 def save_corrections(mapping: dict[str, str]) -> None:
@@ -193,6 +211,13 @@ def format_corrections(mapping: dict[str, str]) -> str:
 
 
 def apply(text: str, mapping: dict[str, str]) -> str:
+    def fix(right):
+        def sub(m):
+            # Keep a capital at the start of a sentence ("Недобе." -> "Надолу.").
+            if m.group(0)[:1].isupper() and right[:1].islower():
+                return right[:1].upper() + right[1:]
+            return right
+        return sub
     for wrong, right in sorted(mapping.items(), key=lambda kv: -len(kv[0])):
-        text = re.sub(r"(?<!\w)" + re.escape(wrong) + r"(?!\w)", right, text, flags=re.IGNORECASE)
+        text = re.sub(r"(?<!\w)" + re.escape(wrong) + r"(?!\w)", fix(right), text, flags=re.IGNORECASE)
     return text

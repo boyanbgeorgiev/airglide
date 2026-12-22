@@ -994,6 +994,10 @@ class Airglide(QObject):
         elif self.bar.listening:
             lines.append((f"Слушам… {TALK_KEY} или ● спира микрофона" if not self.settings.silence_stop
                           else f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)", "#ff9aa6"))
+        engine = getattr(self.listener, "engine", "") if self.listener else ""
+        if self.bar.listening and engine.startswith("local"):
+            why = self.listener.cloud_error or "няма Groq"
+            lines.append((f"⚠ разпознавам локално ({why}) — по-неточно", "#ffb86b"))
         if self.live_status:
             lines.append(("→ " + self.live_status[:600], "#eef1ff" if not self.live_status.endswith("…")
                           else "#9aa3c7"))
