@@ -87,5 +87,5 @@ sleep 1
 nohup "$BIN/airglide" show >/dev/null 2>&1 &
 echo
 echo "  Meta+Alt+G  — лентата (пиши)"
-echo "  Meta+Alt+V  — говори"
+echo "  Meta+Space  — говори (спира сам, когато замълчиш)"
 echo "  Иконката в трея → Настройки… → Anthropic API ключ"

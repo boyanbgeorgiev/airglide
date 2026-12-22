@@ -5,6 +5,10 @@ pays no start-up cost and follow-ups keep their context. It has only
 Airglide's desktop tools (an MCP server): no built-in tools, no user settings
 or plugins. Usage counts toward the subscription's limits, shared with
 Claude Code and claude.ai.
+
+While a request runs, more of it can be sent (send_more): Claude Code takes
+it in at its next step, and echoes each message back when it does
+(--replay-user-messages), so run() knows when everything has been answered.
 """
 from __future__ import annotations
 
@@ -32,6 +36,8 @@ STATUS_FOR_TOOL = {
     "screenshot": "Гледам екрана…", "zoom": "Гледам отблизо…", "click": "Кликвам…", "type_text": "Пиша…",
     "key": "Натискам клавиш…", "scroll": "Превъртам…", "open_app": "Отварям…", "drag": "Влача…",
     "point_at": "Показвам…", "list_windows": "Гледам прозорците…", "switch_to_app": "Превключвам…",
+    "laptop_context": "Гледам какво става на лаптопа…", "t3_start_task": "Пращам към T3 Code…",
+    "t3_send": "Пращам към T3 Code…",
 }
 
 
@@ -57,6 +63,12 @@ class CodeAgent:
         self.last_used = 0.0
         self.shots = 0
         self.stderr_tail: list[str] = []
+        self.turn_lock = threading.Lock()
+        self.in_turn = False     # run() is reading this process's answers
+        self.sent = 0            # messages written in this run
+        self.taken = 0           # of those, how many Claude Code has taken in
+        self.fresh = True        # the process has had no request yet: give it the history
+        self.actions: list[str] = []   # what the last run did, in brief
         self.workdir = DATA_DIR / "claude-work"
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.mcp_file = self.workdir / "mcp.json"
@@ -74,6 +86,7 @@ class CodeAgent:
                "--tools", "", "--strict-mcp-config", "--mcp-config", str(self.mcp_file),
                "--allowedTools", "mcp__airglide", "--permission-mode", "dontAsk",
                "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
+               "--replay-user-messages",
                "--system-prompt", SYSTEM, "--effort", self.settings.effort]
         if self.settings.code_model:
             cmd += ["--model", self.settings.code_model]
@@ -98,6 +111,7 @@ class CodeAgent:
         threading.Thread(target=read_err, daemon=True).start()
         self.proc = proc
         self.shots = 0
+        self.fresh = True
 
     def _kill(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -133,7 +147,28 @@ class CodeAgent:
         self.cancel.set()
 
     # ------------------------------------------------------------ requests
-    def run(self, request: str, status) -> str:
+    def _write(self, proc, text: str) -> None:
+        msg = {"type": "user", "message": {"role": "user", "content": text}}
+        proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
+        proc.stdin.flush()
+
+    def send_more(self, text: str) -> bool:
+        """Add to the request that is running. False when none is (send it with run())."""
+        with self.turn_lock:
+            if not self.in_turn or self.proc is None or self.proc.poll() is not None:
+                return False
+            try:
+                self._write(self.proc, text)
+            except (BrokenPipeError, OSError):
+                return False
+            self.sent += 1
+            return True
+
+    def run(self, request: str, status, on_answer=None) -> str:
+        """Run a request until it and everything added with send_more() is answered.
+
+        on_answer(text) gets each answer but the last (more pieces can mean more answers).
+        """
         if not claude_path():
             return "Не намирам Claude Code (командата claude). Инсталирай го или избери API ключ в Настройки."
         self.cancel.clear()
@@ -144,14 +179,22 @@ class CodeAgent:
             if self.proc is None or self.proc.poll() is not None:
                 self._spawn()
             proc, gen = self.proc, self.gen
-            msg = {"type": "user", "message": {"role": "user",
-                                               "content": f"{request_context(self.target_info())}\n{request}"}}
-            try:
-                proc.stdin.write(json.dumps(msg, ensure_ascii=False) + "\n")
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError):
-                self._kill()
-                return "Claude Code спря неочаквано. Опитай пак."
+            with self.turn_lock:
+                try:
+                    self._write(proc, f"{request_context(self.target_info(), self.fresh)}\n{request}")
+                except (BrokenPipeError, OSError):
+                    self._kill()
+                    return "Claude Code спря неочаквано. Опитай пак."
+                self.in_turn, self.sent, self.taken = True, 1, 0
+                self.fresh = False
+                self.actions = []
+        try:
+            return self._read(gen, status, on_answer)
+        finally:
+            with self.turn_lock:
+                self.in_turn = False
+
+    def _read(self, gen: int, status, on_answer) -> str:
         status("Мисля…")
         texts: list[str] = []
         while True:
@@ -181,19 +224,34 @@ class CodeAgent:
             except ValueError:
                 continue
             kind = ev.get("type")
-            if kind == "assistant":
+            if kind == "user" and ev.get("isReplay"):
+                self.taken += 1
+            elif kind == "assistant":
                 for block in (ev.get("message") or {}).get("content") or []:
                     if block.get("type") == "text" and block.get("text", "").strip():
                         texts.append(block["text"].strip())
                         status(block["text"].strip()[:140])
                     elif block.get("type") == "tool_use":
                         short = block.get("name", "").split("__")[-1]
+                        from .history import brief
+                        if (b := brief(short, block.get("input") or {})):
+                            self.actions.append(b)
                         if short == "screenshot":
                             self.shots += 1
                         status(STATUS_FOR_TOOL.get(short, "Работя…"))
             elif kind == "result":
                 self.last_used = time.time()
-                if not ev.get("is_error") and ev.get("subtype") == "success":
+                ok = not ev.get("is_error") and ev.get("subtype") == "success"
+                with self.turn_lock:
+                    more = ok and self.taken < self.sent   # a piece came in after this answer began
+                    if not more:
+                        self.in_turn = False
+                if more:
+                    if on_answer:
+                        on_answer((ev.get("result") or "").strip())
+                    texts = []
+                    continue
+                if ok:
                     return (ev.get("result") or (texts[-1] if texts else "Готово.")).strip()
                 error = str(ev.get("result") or ev.get("subtype") or "")
                 low = error.lower()

@@ -30,6 +30,13 @@ How to work:
 - Typing goes through the clipboard, so any language and symbols work.
 - Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.
 - If something blocks you (a login, a captcha, a missing app), stop and say what is needed.
+- For their projects, recent work or files, call laptop_context first. Code changes in a project go to T3 Code (t3_start_task / t3_send) rather than being typed through the screen.
+- "Earlier:" at the start of a conversation lists recent requests and what was done; use it to understand follow-ups like "and now send it" or "undo that".
+
+Spoken requests arrive while the person is still talking, one phrase at a time:
+- A message starting with [speaking] is the start of a dictation and more may follow; [more] continues it, possibly while you are already working. Read all the pieces together as one request.
+- Start as soon as the intent is clear; don't wait for the end. If the words so far are an unfinished thought (for example just "open" or "and then"), do nothing and reply exactly WAITING.
+- A later piece can add to, correct or cancel what you are doing ("no, the other one", "and also…"); follow the latest wish. [done speaking] means no more pieces will come: finish whatever is still clear.
 
 Your final reply appears in a small bubble and may be read aloud: one to three short sentences, plain text, no markdown or lists, in the language of the request."""
 
@@ -46,6 +53,30 @@ CUSTOM_TOOLS = [
         "description": "Bring an open window to the front by app name or part of its title. Fails if no such window is open.",
         "input_schema": {"type": "object", "properties": {"name": {"type": "string"}},
                          "required": ["name"], "additionalProperties": False},
+        "strict": True,
+    },
+    {
+        "name": "laptop_context",
+        "description": "What is going on on the laptop: open windows, T3 Code projects (with paths and git state) and recent T3 Code threads, recently used files. Call it when a request refers to their projects, recent work or files, instead of hunting on screen.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "strict": True,
+    },
+    {
+        "name": "t3_start_task",
+        "description": "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first. Use for real code work in a project rather than doing it through the screen.",
+        "input_schema": {"type": "object", "properties": {
+            "project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
+            "message": {"type": "string", "description": "The task for the coding agent, self-contained"}},
+            "required": ["project", "message"], "additionalProperties": False},
+        "strict": True,
+    },
+    {
+        "name": "t3_send",
+        "description": "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first.",
+        "input_schema": {"type": "object", "properties": {
+            "thread": {"type": "string", "description": "Thread title or id from laptop_context"},
+            "message": {"type": "string"}},
+            "required": ["thread", "message"], "additionalProperties": False},
         "strict": True,
     },
     {
@@ -75,11 +106,18 @@ CUSTOM_TOOLS = [
 TOOLS = [{"type": "computer_toolset_20260801"}, *CUSTOM_TOOLS]
 
 
-def request_context(target: dict | None) -> str:
+def request_context(target: dict | None, fresh: bool = False) -> str:
+    """The line before each request; a new conversation also gets the recent history."""
     context = f"[{dt.datetime.now():%A %d %B %Y, %H:%M}"
     if target:
         context += f"; app in front: {target.get('app')} — \"{target.get('title', '')[:80]}\""
-    return context + "]"
+    context += "]"
+    if fresh:
+        from . import history
+        past = history.summary()
+        if past:
+            context = f"Earlier (recent requests, oldest first):\n{past}\n\n{context}"
+    return context
 
 
 @dataclass
@@ -106,6 +144,10 @@ class Agent:
         self.session = Session()
         self.ex.shots = 0
 
+    def forget(self) -> None:
+        """New conversation without the earlier history."""
+        self.reset()
+
     def run(self, request: str) -> str:
         ex = self.ex
         ex.cancel.clear()
@@ -115,12 +157,15 @@ class Agent:
         if time.time() - s.last_used > SESSION_IDLE or ex.shots >= SESSION_MAX_SHOTS:
             self.reset()
             s = self.session
+        fresh = not s.messages
         s.last_used = time.time()
+        self.actions = []
         try:
             self.env.vin.pos = kwin.cursor()
         except Exception:
             pass
-        s.messages.append({"role": "user", "content": f"{request_context(self.env.target_info())}\n{request}"})
+        s.messages.append({"role": "user",
+                           "content": f"{request_context(self.env.target_info(), fresh)}\n{request}"})
 
         final = ""
         for _ in range(self.settings.max_steps):
@@ -150,6 +195,9 @@ class Agent:
                 elif failed and is_computer:
                     results.append(self._result(tu, HALT, error=True))
                 else:
+                    from .history import brief
+                    if (b := brief(tu.name, dict(tu.input or {}))):
+                        self.actions.append(b)
                     try:
                         results.append(self._result(tu, self._content(ex.do(tu.name, dict(tu.input or {})))))
                     except Cancelled:

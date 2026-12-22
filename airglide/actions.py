@@ -130,6 +130,22 @@ class Executor:
             ok = self.env.confirm(args["question"])
             self.confirmed = ok
             return [("text", "approved" if ok else "declined")]
+        if name == "laptop_context":
+            from . import context
+            wins = [w for w in kwin.windows() if not desktop.is_own(w)]
+            return [("text", context.snapshot(wins))]
+        if name in ("t3_start_task", "t3_send"):
+            from . import context
+            where = args.get("project") or args.get("thread") or ""
+            what = "започна задача в T3 Code" if name == "t3_start_task" else "пратя съобщение в T3 Code"
+            if not self.env.confirm(f"Да {what} ({where}): „{args['message'][:140]}“?"):
+                return [("text", "declined")]
+            try:
+                if name == "t3_start_task":
+                    return [("text", context.t3_start(args["project"], args["message"]))]
+                return [("text", context.t3_send(args["thread"], args["message"]))]
+            except Exception as e:
+                raise ToolError(str(e))
 
         # Everything below sends input, so the person's app must have focus, not the bar.
         if name in ("type", "type_text", "key", "hold_key"):

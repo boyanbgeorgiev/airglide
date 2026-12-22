@@ -191,7 +191,8 @@ def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: i
     """Place one of airglide's own windows. Wayland apps cannot move themselves; KWin can.
 
     mode 'bottom': centred near the bottom of the active screen (or of the screen holding
-    window `screen_of`); mode 'at': top-left at x, y in desktop pixels.
+    window `screen_of`); mode 'top': x, y are the offset of the window's top centre from the
+    top centre of that screen; mode 'at': top-left at x, y in desktop pixels.
     """
     return run("""
 var caption = %s, mode = %s, W = %d, H = %d, X = %d, Y = %d, act = %s, ref = %s;
@@ -203,6 +204,11 @@ if (!me) { reply(null); } else {
   if (mode === "bottom") {
     var area = workspace.clientArea(KWin.MaximizeArea, screen, workspace.currentDesktop);
     X = Math.round(area.x + (area.width - W) / 2); Y = Math.round(area.y + area.height - H - 18);
+  } else if (mode === "top") {
+    var area = workspace.clientArea(KWin.MaximizeArea, screen, workspace.currentDesktop);
+    X = Math.round(area.x + (area.width - W) / 2 + X); Y = Math.round(area.y + Y);
+    X = Math.max(area.x, Math.min(X, area.x + area.width - W));
+    Y = Math.max(area.y, Math.min(Y, area.y + area.height - H));
   }
   me.frameGeometry = {x: X, y: Y, width: W, height: H};
   me.keepAbove = true; me.skipTaskbar = true; me.skipSwitcher = true; me.skipPager = true;
@@ -222,24 +228,44 @@ if (!me) { reply(null); } else {
         "true" if activate else "false", json.dumps(screen_of)))
 
 
+def own_offset(caption: str) -> dict | None:
+    """Where one of our windows is, as place_own's 'top' offsets on the screen it is on."""
+    return run("""
+var me = null;
+workspace.stackingOrder.forEach(function(w){ if (w.resourceClass === "airglide" && w.caption === %s) me = w; });
+if (!me) { reply(null); } else {
+  var area = workspace.clientArea(KWin.MaximizeArea, me.output, workspace.currentDesktop);
+  var g = me.frameGeometry;
+  reply({x: Math.round(g.x + g.width / 2 - (area.x + area.width / 2)), y: Math.round(g.y - area.y)});
+}""" % json.dumps(caption))
+
+
 SHORTCUT_COMPONENT = "airglide"
 _shortcut_handlers: dict[str, callable] = {}
 
 
-def register_shortcuts(shortcuts: dict[str, tuple[str, int]], handler) -> dict[str, bool]:
-    """shortcuts: action -> (friendly name, Qt key code). handler(action) runs on the GLib thread.
+def register_shortcuts(shortcuts: dict[str, tuple[str, list[int], list[int]]], handler) -> dict[str, bool]:
+    """shortcuts: action -> (friendly name, Qt key codes, earlier defaults).
 
-    Uses KDE's kglobalaccel, so the keys also show up (and can be changed) in
-    System Settings > Shortcuts > Airglide.
+    handler(action) runs on the GLib thread. Uses KDE's kglobalaccel, so the keys
+    also show up (and can be changed) in System Settings > Shortcuts > Airglide.
+    Keys the person chose are kept; keys still at an earlier default move to the new one.
     """
     start()
     ka = dbus.Interface(_bus.get_object("org.kde.kglobalaccel", "/kglobalaccel"), "org.kde.KGlobalAccel")
     out = {}
-    for action, (friendly, key) in shortcuts.items():
+    for action, (friendly, keys, old) in shortcuts.items():
         aid = dbus.Array([SHORTCUT_COMPONENT, action, "Airglide", friendly], signature="s")
         ka.doRegister(aid)
-        # Flags: SetPresent (2). Without NoAutoloading a key the person changed is kept.
-        got = ka.setShortcut(aid, dbus.Array([key], signature="i"), dbus.UInt32(0x2))
+        want = dbus.Array(keys, signature="i")
+        ka.setShortcut(aid, want, dbus.UInt32(0x1))   # IsDefault: what "Reset" goes back to
+        try:
+            current = [int(k) for k in ka.shortcut(aid) if int(k)]
+        except dbus.DBusException:
+            current = []
+        # SetPresent (2); NoAutoloading (4) replaces a stored key that is only an old default.
+        flags = 0x2 | (0x4 if current and sorted(current) == sorted(old) else 0)
+        got = ka.setShortcut(aid, want, dbus.UInt32(flags))
         out[action] = bool(len(got) and int(got[0]) != 0)
 
     def pressed(component, action, *_):

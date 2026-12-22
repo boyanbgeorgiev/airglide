@@ -16,16 +16,25 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QFormLayout, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
                                QPushButton, QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
-from . import commands, config, desktop, kwin
+from . import commands, config, context, desktop, history, kwin
 from .inputdev import VirtualInput
 from .speech import GroqTranscriber, Listener, Speaker
 
 BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
-BAR_WIDTH = 680
-QT_META, QT_ALT = 0x10000000, 0x08000000
-SHORTCUTS = {"toggle": ("Show or hide Airglide", QT_META | QT_ALT | ord("G")),
-             "talk": ("Talk to Airglide", QT_META | QT_ALT | ord("V"))}
+BAR_WIDTH = 540
+BAR_TOP = 60          # default distance from the top of the screen: below the title bars
+QT_META, QT_ALT, QT_SPACE = 0x10000000, 0x08000000, 0x20
+# action -> (name, keys, earlier default keys that get moved to the new ones)
+SHORTCUTS = {"toggle": ("Show or hide Airglide", [QT_META | QT_ALT | ord("G")], []),
+             "talk": ("Talk to Airglide", [QT_META | QT_SPACE, QT_META | QT_ALT | ord("V")],
+                      [QT_META | QT_ALT | ord("V")])}
+TALK_KEY = "Meta+Space"
+
+WAITING = "WAITING"   # the model's answer to an unfinished spoken thought
+STOP_WORDS = ("stop", "стоп", "спри", "cancel", "отказ", "откажи")
+YES_WORDS = ("да", "добре", "давай", "може", "потвърждавам", "yes", "ok", "okay", "окей", "go ahead")
+NO_WORDS = ("не", "недей", "no", "не го прави")
 
 ACCENT = QColor("#7c9cff")
 
@@ -61,7 +70,8 @@ class Bridge(QObject):
     status = Signal(str)
     level = Signal(float)
     heard = Signal(str)
-    partial = Signal(str)
+    phrase = Signal(str)
+    done = Signal(str)
     ask = Signal(str)
     point = Signal(float, float, str)
     shortcut = Signal(str)
@@ -77,6 +87,7 @@ class Bar(QWidget):
     stop_clicked = Signal()
     menu_clicked = Signal()
     answered = Signal(bool)
+    dragged = Signal()
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -89,19 +100,19 @@ class Bar(QWidget):
 
         self.reply = QLabel()
         self.reply.setWordWrap(True)
-        self.reply.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.reply.setStyleSheet("color:#eef1ff; font-size:15px; padding:2px 6px;")
+        self.reply.setToolTip("Влачи, за да преместиш лентата")
+        self.reply.setStyleSheet("color:#eef1ff; font-size:13px; padding:1px 4px;")
         self.reply.hide()
 
         self.question = QLabel()
         self.question.setWordWrap(True)
-        self.question.setStyleSheet("color:#ffd88a; font-size:15px; padding:2px 6px;")
+        self.question.setStyleSheet("color:#ffd88a; font-size:13px; padding:1px 4px;")
         self.yes = QPushButton("Да, позволи")
         self.no = QPushButton("Не")
         for b, color in ((self.yes, "#4c7dff"), (self.no, "#3a3d4a")):
             b.setCursor(Qt.PointingHandCursor)
             b.setStyleSheet(f"QPushButton{{background:{color};color:white;border:none;border-radius:10px;"
-                            "padding:6px 14px;font-size:14px}} QPushButton:hover{{background:#5d8bff}}")
+                            "padding:4px 12px;font-size:13px}} QPushButton:hover{{background:#5d8bff}}")
         self.yes.clicked.connect(lambda: self.answered.emit(True))
         self.no.clicked.connect(lambda: self.answered.emit(False))
         qrow = QHBoxLayout()
@@ -114,7 +125,7 @@ class Bar(QWidget):
 
         self.mic = QToolButton()
         self.mic.setText("🎤")
-        self.mic.setToolTip("Говори; натисни пак, когато си готов (Meta+Alt+V)")
+        self.mic.setToolTip(f"Говори ({TALK_KEY}); спира сам, когато замълчиш")
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Попитай или кажи какво да направя…  (Esc скрива)")
         self.edit.returnPressed.connect(self._submit)
@@ -127,11 +138,11 @@ class Bar(QWidget):
         self.gear.setToolTip("Меню")
         for b in (self.mic, self.stop, self.gear):
             b.setCursor(Qt.PointingHandCursor)
-            b.setFixedSize(36, 36)
-            b.setStyleSheet("QToolButton{background:#2b2e3b;color:#dfe4ff;border:none;border-radius:18px;"
-                            "font-size:16px} QToolButton:hover{background:#3b3f52}")
-        self.edit.setStyleSheet("QLineEdit{background:transparent;color:white;border:none;font-size:16px;"
-                                "padding:6px} QLineEdit::placeholder{color:#8d93ad}")
+            b.setFixedSize(28, 28)
+            b.setStyleSheet("QToolButton{background:rgba(43,46,59,200);color:#dfe4ff;border:none;"
+                            "border-radius:14px;font-size:13px} QToolButton:hover{background:#3b3f52}")
+        self.edit.setStyleSheet("QLineEdit{background:transparent;color:white;border:none;font-size:14px;"
+                                "padding:3px} QLineEdit::placeholder{color:#8d93ad}")
         self.mic.clicked.connect(self.mic_clicked)
         self.stop.clicked.connect(self.stop_clicked)
         self.gear.clicked.connect(self.menu_clicked)
@@ -143,8 +154,8 @@ class Bar(QWidget):
         row.addWidget(self.stop)
         row.addWidget(self.gear)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 12, 16, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(12, 7, 12, 7)
+        lay.setSpacing(4)
         lay.addWidget(self.reply)
         lay.addWidget(self.question_box)
         lay.addLayout(row)
@@ -156,6 +167,13 @@ class Bar(QWidget):
             self.edit.clear()
             self.submitted.emit(text)
 
+    def mousePressEvent(self, e):
+        # Drag the bar by any empty part of it; KWin moves it (Wayland apps can't move themselves).
+        if e.button() == Qt.LeftButton and self.windowHandle() and self.windowHandle().startSystemMove():
+            self.dragged.emit()
+            return
+        super().mousePressEvent(e)
+
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
             if self.busy or self.listening:
@@ -166,7 +184,7 @@ class Bar(QWidget):
         super().keyPressEvent(e)
 
     def set_reply(self, text: str, color: str = "#eef1ff"):
-        self.reply.setStyleSheet(f"color:{color}; font-size:15px; padding:2px 6px;")
+        self.reply.setStyleSheet(f"color:{color}; font-size:13px; padding:1px 4px;")
         self.reply.setText(text)
         self.reply.setVisible(bool(text))
         self.adjustSize()
@@ -180,7 +198,7 @@ class Bar(QWidget):
         self.listening = on
         self.mic.setText("●" if on else "🎤")
         self.mic.setStyleSheet(
-            "QToolButton{background:%s;color:white;border:none;border-radius:18px;font-size:16px}"
+            "QToolButton{background:%s;color:white;border:none;border-radius:14px;font-size:13px}"
             % ("#d64b5b" if on else "#2b2e3b"))
         self.stop.setVisible(self.busy or on)
         self.update()
@@ -199,9 +217,9 @@ class Bar(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         r = QRectF(self.rect()).adjusted(2, 2, -2, -2)
-        p.setPen(QPen(QColor(255, 255, 255, 30), 1))
-        p.setBrush(QColor(22, 24, 33, 238))
-        p.drawRoundedRect(r, 22, 22)
+        p.setPen(QPen(QColor(255, 255, 255, 35), 1))
+        p.setBrush(QColor(22, 24, 33, 218))   # see-through, still readable
+        p.drawRoundedRect(r, 16, 16)
         if self.listening:
             w = r.width() * max(0.05, min(1.0, self.level))
             p.setPen(Qt.NoPen)
@@ -348,14 +366,24 @@ class SettingsDialog(QDialog):
         self.whisper.setCurrentText(settings.whisper_model)
         form.addRow("Локален модел (живо / офлайн)", self.whisper)
         self.lang = QComboBox()
-        self.lang.addItem("автоматично", "")
-        self.lang.addItem("български", "bg")
-        self.lang.addItem("English", "en")
+        self.lang.addItem("български + English (смесено)", "bg")
+        self.lang.addItem("само English", "en")
+        self.lang.addItem("автоматично (по-слабо за смесена реч)", "")
         self.lang.setCurrentIndex(max(0, self.lang.findData(settings.voice_language)))
         form.addRow("Език на говора", self.lang)
+        self.stream = QCheckBox("Започвай още докато говоря")
+        self.stream.setChecked(settings.voice_stream)
+        form.addRow("", self.stream)
+        self.silence = QComboBox()
+        for label, v in (("след 2 s тишина", 2.0), ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0),
+                         ("само ръчно", 0.0)):
+            self.silence.addItem(label, v)
+        i = self.silence.findData(float(settings.silence_stop))
+        self.silence.setCurrentIndex(i if i >= 0 else 1)
+        form.addRow("Спирай записа", self.silence)
         note = QLabel("Абонаментът ползва лимита ти в claude.ai (общ с Claude Code).\n"
                       "API ключът ползва кредитите в console.anthropic.com; пази се в KWallet.\n"
-                      "Клавиши: Meta+Alt+G — лентата, Meta+Alt+V — говори. Сменят се в\n"
+                      f"Клавиши: Meta+Alt+G — лентата, {TALK_KEY} — говори. Сменят се в\n"
                       "Системни настройки → Клавишни комбинации → Airglide.")
         note.setStyleSheet("color:gray")
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
@@ -379,6 +407,8 @@ class SettingsDialog(QDialog):
         s.whisper_model = self.whisper.currentText()
         s.speech_service = self.stt.currentData()
         s.voice_language = self.lang.currentData()
+        s.voice_stream = self.stream.isChecked()
+        s.silence_stop = float(self.silence.currentData())
         s.save()
         if self.groq_key.text().strip():
             config.set_groq_key(self.groq_key.text())
@@ -403,8 +433,27 @@ class Airglide(QObject):
         self.target: dict | None = None
         self.agent = None
         self.code_agent = None
-        self.worker: threading.Thread | None = None
         self.cancel = threading.Event()
+        # Requests. Each dictation or typed line is one request (an id). A worker thread runs
+        # them in order from `pending`; pieces of the request being worked on go straight into
+        # the model's running turn, and a new request waits in the queue behind it.
+        self.work_lock = threading.Lock()
+        self.pending: list[dict] = []      # {"id", "kind": voice|typed|raw, "texts": [...]}
+        self.working = False
+        self.seq = 0
+        self.rec_id: int | None = None     # the request being dictated now
+        self.cur_id: int | None = None     # the request the worker is on
+        self.started: set[int] = set()     # requests the model has seen
+        self.ended: set[int] = set()       # requests whose recording is over (typed: at once)
+        self.done_sent: set[int] = set()   # "[done speaking]" went to the model
+        self.waiting_id: int | None = None # the model answered WAITING to this request
+        self.local_done: dict[int, list[str]] = {}   # what ran without the model, per request
+        self.req_log: dict[int, dict] = {}            # for the history
+        self.heard: list[str] = []         # phrases of the current dictation
+        self.live_status = ""
+        self.voice = False                 # the latest request came by voice
+        self.replies: dict[int, str] = {}  # answers not shown yet, per request
+        self.wrapped = True                # the latest answers are on show
         self._answer: list = []
         self._answered = threading.Event()
 
@@ -413,10 +462,11 @@ class Airglide(QObject):
 
         b = self.bridge
         b.reply.connect(self._on_reply)
-        b.status.connect(lambda t: self.bar.set_reply(t, "#aab3d6"))
+        b.status.connect(self._on_status)
         b.level.connect(self._on_level)
         b.heard.connect(self._on_heard)
-        b.partial.connect(self._on_partial)
+        b.phrase.connect(self._on_phrase)
+        b.done.connect(self._on_done)
         b.ask.connect(self._on_ask)
         b.point.connect(self.pointer.show_at)
         b.shortcut.connect(self._on_shortcut)
@@ -427,6 +477,7 @@ class Airglide(QObject):
         self.bar.stop_clicked.connect(self.stop)
         self.bar.menu_clicked.connect(lambda: self.menu.popup(self.bar.mapToGlobal(self.bar.gear.geometry().bottomLeft())))
         self.bar.answered.connect(self._on_answered)
+        self.bar.dragged.connect(self._on_dragged)
 
         self.anim = QTimer(self)
         self.anim.timeout.connect(self.bar.update)
@@ -443,8 +494,9 @@ class Airglide(QObject):
         self.tray.setToolTip("Airglide — Meta+Alt+G")
         self.menu = QMenu()
         for text, fn in (("Покажи лентата  (Meta+Alt+G)", self.show_bar),
-                         ("Говори  (Meta+Alt+V)", self.talk),
-                         ("Нов разговор", self.new_conversation),
+                         (f"Говори  ({TALK_KEY})", self.talk),
+                         ("Нов разговор (без история)", self.new_conversation),
+                         ("Лентата горе в центъра", self.reset_bar_position),
                          ("Провери настройката", self.check_setup),
                          ("Настройки…", self.open_settings),
                          ("Изход", self.quit)):
@@ -474,7 +526,10 @@ class Airglide(QObject):
         key = config.get_groq_key() if s.speech_service == "groq" else None
         if key:
             cloud = GroqTranscriber(key, s.groq_model, s.voice_language)
-        return Listener(s.whisper_model, s.voice_language, cloud=cloud)
+        listener = Listener(s.whisper_model, s.voice_language, cloud=cloud)
+        listener.vocabulary = _safe(context.vocabulary) or ""
+        listener.save_to = str(config.DATA_DIR / "last-dictation.wav")
+        return listener
 
     def _load_listener(self):
         listener = self.listener
@@ -491,10 +546,39 @@ class Airglide(QObject):
         return False
 
     def _place(self, activate: bool):
+        """Top centre of the screen with their window (or where they dragged it to)."""
         h = self.bar.sizeHint().height()
         ref = self.target["id"] if self.target else None
-        threading.Thread(target=lambda: _safe(kwin.place_own, BAR_CAPTION, "bottom", BAR_WIDTH, h,
+        pos = self.settings.extra.get("bar_pos") or {}
+        dx, dy = int(pos.get("x", 0)), int(pos.get("y", BAR_TOP))
+        threading.Thread(target=lambda: _safe(kwin.place_own, BAR_CAPTION, "top", BAR_WIDTH, h, dx, dy,
                                               activate=activate, screen_of=ref), daemon=True).start()
+
+    def _on_dragged(self):
+        """They are moving the bar: once it settles, remember where (relative to the screen)."""
+        self._drag_seq = getattr(self, "_drag_seq", 0) + 1
+        seq = self._drag_seq
+
+        def watch():
+            last, still, started = None, 0, time.time()
+            while seq == self._drag_seq and time.time() - started < 60:
+                time.sleep(0.3)
+                pos = _safe(kwin.own_offset, BAR_CAPTION)
+                if pos is None:
+                    return
+                still = still + 1 if pos == last else 0
+                last = pos
+                if still >= 4 and time.time() - started > 1.0:
+                    self.settings.extra["bar_pos"] = pos
+                    _safe(self.settings.save)
+                    return
+        threading.Thread(target=watch, daemon=True).start()
+
+    def reset_bar_position(self):
+        self.settings.extra.pop("bar_pos", None)
+        self.settings.save()
+        if self.bar.isVisible():
+            self._place(activate=False)
 
     def _remember_target(self):
         w = _safe(kwin.active_window)
@@ -518,10 +602,10 @@ class Airglide(QObject):
             self.show_bar()
 
     def _maybe_hide(self):
-        if self.bar.busy or self.bar.listening or self.bar.question_box.isVisible():
+        if self.bar.busy or self.bar.listening or self.working or self.bar.question_box.isVisible():
             return
-        if self.bar.edit.hasFocus() and self.bar.isActiveWindow():
-            return
+        if self.bar.edit.hasFocus() and self.bar.isActiveWindow() and (self.bar.edit.text() or not self.voice):
+            return   # they are typing
         self.bar.hide()
 
     def _on_shortcut(self, action: str):
@@ -539,19 +623,31 @@ class Airglide(QObject):
         if self.bar.listening:
             self.finish_talking()
             return
-        if self.bar.busy:
-            self.stop()
+        self.autohide.stop()
         if not self.bar.isVisible():
-            self.show_bar()
+            # Show without taking the focus: their app keeps it, and the bar can hide by itself.
+            self._remember_target()
+            self.bar.adjustSize()
+            self.bar.show()
+            self._place(activate=False)
         self.speaker.stop()
+        self.voice = True
+        with self.work_lock:
+            self.seq += 1
+            self.rec_id = self.seq     # a new request; queued if the model is busy with another
+            self.req_log[self.rec_id] = {"ask": [], "did": [], "reply": ""}
+        self.heard = []
+        self.wrapped = False
+        self.live_status = "" if not self.working else self.live_status
         self.bar.set_listening(True)
-        self.bar.set_reply("Слушам… Когато си готов: ● или Meta+Alt+V. Esc отказва.", "#ff9aa6")
+        self._show_live()
         listener = self.listener
+        silence = self.settings.silence_stop
 
         def run():
             try:
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
-                                       on_partial=lambda t: self.bridge.partial.emit(t))
+                                       on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence)
                 self.bridge.heard.emit(text)
             except Exception as e:
                 traceback.print_exc()
@@ -561,54 +657,159 @@ class Airglide(QObject):
         threading.Thread(target=run, daemon=True).start()
 
     def finish_talking(self):
-        """The person is done: stop recording and send what they said."""
+        """The person is done: stop recording; what is still being recognised gets sent."""
         self.listener.stop()
-        self.bar.set_reply("Разпознавам последното…", "#aab3d6")
-
-    def _on_partial(self, text: str):
-        if self.bar.listening:
-            self.bar.set_reply("„" + text + "“", "#ffd0d6")
 
     def _on_level(self, v: float):
         self.bar.level = v
 
+    def _show_live(self):
+        heard = " ".join(self.heard)
+        if len(heard) > 160:
+            heard = "…" + heard[-160:]
+        if heard:
+            lines = ["„" + heard + "“"]
+        elif self.bar.listening:
+            lines = [f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)"]
+        else:
+            lines = []
+        if self.live_status:
+            lines.append("→ " + self.live_status[:150])
+        queued = len({e["id"] for e in self.pending if e["id"] != self.cur_id})
+        if queued:
+            lines.append(f"на опашка: {queued}")
+        self.bar.set_reply("\n".join(lines), "#ffd0d6" if self.bar.listening else "#aab3d6")
+
+    def _on_status(self, text: str):
+        if text.strip().strip(".…").upper() == WAITING:
+            return
+        if not text:   # just a refresh (a new request started)
+            if self.voice:
+                self.live_status = ""
+                self._show_live()
+            return
+        if self.voice and (self.bar.listening or self.working):
+            self.live_status = text
+            self._show_live()
+        else:
+            self.bar.set_reply(text, "#aab3d6")
+
+    def _on_phrase(self, text: str):
+        """A recognised piece of the dictation, while they may still be talking."""
+        if not self.bar.listening or self.rec_id is None:
+            return   # cancelled
+        said = commands._clean(text)
+        if self.bar.question_box.isVisible() and (said in YES_WORDS or said in NO_WORDS):
+            self._on_answered(said in YES_WORDS)
+            return
+        if said in STOP_WORDS:
+            self.stop()
+            self.bar.set_reply("Спрях.", "#aab3d6")
+            self.autohide.start(2000)
+            return
+        self.heard.append(text)
+        if self.settings.voice_stream:
+            self._dispatch(self.rec_id, "voice", text)
+        self._show_live()
+
     def _on_heard(self, text: str):
-        if not self.bar.listening and not text:
-            return  # cancelled with Esc / ■
+        """Recording ended (by itself, by hand or cancelled)."""
+        if not self.bar.listening:
+            return   # cancelled with Esc / ■
         self.bar.set_listening(False)
+        d, self.rec_id = self.rec_id, None
         err = self.listener.cloud_error
         if err and err != self._cloud_warned:
             self._cloud_warned = err
             self.tray.showMessage("Airglide", f"Groq не отговори ({err}) — ползвам локалното разпознаване.")
-        if not text:
-            self.bar.set_reply("Не чух нищо.", "#aab3d6")
-            self.autohide.start(6000)
-            return
-        if commands._clean(text) in ("stop", "стоп", "спри", "cancel", "отказ"):
-            self.stop()
-            self.bar.set_reply("Спрях.", "#aab3d6")
-            return
-        self.submit(text, spoken=True)
+        if d is not None and not self.settings.voice_stream and self.heard:
+            self._dispatch(d, "typed", " ".join(self.heard))
+        with self.work_lock:
+            if d is not None:
+                self.ended.add(d)
+                if self.waiting_id == d and d not in self.done_sent:
+                    # They stopped mid-thought: let the model act on what it has.
+                    self.done_sent.add(d)
+                    if not (self.working and self.cur_id == d and self.code_agent is not None
+                            and self.code_agent.send_more("[done speaking]")):
+                        self._enqueue(d, "raw", "[done speaking]", first=True)
+            start = self.pending and not self.working and not self._held()
+            if start:
+                self.working = True
+        if start:
+            self._start_worker()
+        self._flush_history(d)
+        self._show_live()
+        self._wrap_up()
 
     # ----------------------------------------------------------- requests
-    def submit(self, text: str, spoken: bool = False):
-        if self.worker and self.worker.is_alive():
-            self.bar.set_reply("Още работя по предишното — натисни ■, за да го спра.", "#ffd88a")
-            return
-        self.autohide.stop()
+    def submit(self, text: str):
+        """Typed into the bar."""
+        self.voice = False
         self.speaker.stop()
+        with self.work_lock:
+            self.seq += 1
+            d = self.seq
+            self.req_log[d] = {"ask": [], "did": [], "reply": ""}
+            self.ended.add(d)
+        self.bar.set_reply("…" if not self.working else "Добавих го на опашката.", "#aab3d6")
+        self._dispatch(d, "typed", text)
+
+    def _enqueue(self, d: int, kind: str, text: str, first: bool = False):
+        """Add a piece of request d to the queue, which stays in request order (work_lock held).
+
+        first=True puts it before the other pieces of the same request.
+        """
+        for e in self.pending:
+            if e["id"] == d and e["kind"] == kind:
+                e["texts"].append(text)
+                return
+        at = next((i for i, e in enumerate(self.pending)
+                   if e["id"] > d or (first and e["id"] == d)), len(self.pending))
+        self.pending.insert(at, {"id": d, "kind": kind, "texts": [text]})
+
+    def _held(self) -> bool:
+        """The next request must wait: the one before it is still being dictated (work_lock held)."""
+        return bool(self.pending) and self.rec_id is not None and self.rec_id in self.started \
+            and self.pending[0]["id"] > self.rec_id
+
+    def _dispatch(self, d: int, kind: str, text: str):
+        """Hand over a piece of request d.
+
+        The request being worked on takes it at once (into the model's running turn when it
+        is mid-way); any other request waits in the queue behind the current one.
+        """
+        if d in self.req_log:
+            self.req_log[d]["ask"].append(text)
+        with self.work_lock:
+            if self.working and self.cur_id == d and kind == "voice" and d in self.started \
+                    and self.code_agent is not None and self.code_agent.send_more("[more] " + text):
+                return
+            self._enqueue(d, kind, text)
+            if self.working or self._held():
+                return   # queued behind what is running, or behind a dictation still going on
+            self.working = True
+        self._start_worker()
+
+    def _start_worker(self):
+        self.wrapped = False
         self.cancel.clear()
-        self.bar.set_reply(("„" + text + "“") if spoken else "…", "#aab3d6")
-        self.bridge.busy.emit(True)
-        self.worker = threading.Thread(target=self._work, args=(text,), daemon=True)
-        self.worker.start()
+        self.autohide.stop()
+        self.bar.set_busy(True)
+        threading.Thread(target=self._work, daemon=True).start()
 
     def stop(self):
+        """■ / Esc / "стоп": stop the current request, the queue and the recording."""
         self.cancel.set()
+        with self.work_lock:
+            self.pending.clear()
+            self.waiting_id = None
         if self.bar.listening:
             self.listener.stop(discard=True)
+            self.rec_id = None
             self.bar.set_listening(False)
             self.bar.set_reply("Отказах.", "#aab3d6")
+            self.autohide.start(2000)
         self.speaker.stop()
         if self.agent:
             self.agent.cancel.set()
@@ -617,14 +818,108 @@ class Airglide(QObject):
         if self.bar.question_box.isVisible():
             self._on_answered(False)
 
-    def _work(self, text: str):
-        try:
-            reply = self._handle(text)
-        except Exception as e:
-            traceback.print_exc()
-            reply = self._explain_error(e)
-        self.bridge.busy.emit(False)
-        self.bridge.reply.emit(reply)
+    def _work(self):
+        last = ""
+        while True:
+            with self.work_lock:
+                if not self.pending or self.cancel.is_set() or self._held():
+                    if self.cancel.is_set():
+                        self.pending.clear()
+                    self.working = False
+                    prev, self.cur_id = self.cur_id, None
+                    break
+                entry = self.pending.pop(0)
+                prev, self.cur_id = self.cur_id, entry["id"]
+            if prev is not None and prev != entry["id"]:
+                self._flush_history(prev)
+            self.bridge.status.emit("")   # refresh the queue count
+            d = entry["id"]
+            try:
+                reply = self._handle(d, entry["kind"], entry["texts"])
+            except Exception as e:
+                traceback.print_exc()
+                reply = self._explain_error(e)
+            waiting = reply.strip().strip(".…").upper() == WAITING
+            with self.work_lock:
+                if waiting:
+                    if d in self.done_sent and d in self.ended:
+                        waiting, reply = False, "Не разбрах докрай — кажи го пак."
+                    else:
+                        self.waiting_id = d
+                        if d in self.ended:
+                            self.done_sent.add(d)
+                            self._enqueue(d, "raw", "[done speaking]", first=True)
+                elif self.waiting_id == d:
+                    self.waiting_id = None
+            if not waiting:
+                if d in self.req_log:
+                    self.req_log[d]["reply"] = reply
+                with self.work_lock:
+                    self.replies[d] = reply   # the latest answer of each request, until shown
+                if self.pending:
+                    self.bridge.status.emit(reply)
+        self._flush_history(prev)
+        self.bridge.done.emit("")
+
+    def _flush_history(self, d: int | None):
+        """Write request d to the history once it is over (recorded and answered)."""
+        if d is None:
+            return
+        with self.work_lock:
+            busy = (self.working and self.cur_id == d) or any(e["id"] == d for e in self.pending)
+            if busy or d not in self.ended or d not in self.req_log:
+                return
+            log = self.req_log.pop(d)
+        if log["ask"] and log["reply"]:
+            app = (self.target or {}).get("app", "")
+            _safe(history.add, " ".join(log["ask"]), log["reply"], log["did"], app)
+
+    def _on_done(self, reply: str):
+        self.bar.set_busy(False)
+        self._wrap_up()
+
+    def _wrap_up(self):
+        """Called when recording or the work ends: finish up once both have."""
+        if self.bar.listening or self.working or self.wrapped:
+            return
+        self.wrapped = True   # once per burst of work: a late signal must not show "Готово." over it
+        with self.work_lock:
+            answers = [self.replies[k] for k in sorted(self.replies)][-3:]
+            self.replies.clear()
+        reply = "\n".join(a for a in answers if a)
+        self.live_status = ""
+        if self.voice and not reply:
+            self.bar.set_reply("Не чух нищо." if not self.heard else "Готово.", "#aab3d6")
+            self.autohide.start(2500)
+            return
+        self._on_reply(reply or "Готово.")
+
+    def _handle(self, d: int, kind: str, texts: list[str]) -> str:
+        first = d not in self.started
+        if kind in ("voice", "typed") and first and len(texts) == 1:
+            plan = commands.parse(texts[0], self._can_open)
+            if plan is not None:
+                self.local_done.setdefault(d, []).append(texts[0])
+                if d in self.req_log:
+                    self.req_log[d]["did"].append("без модел: " + texts[0][:60])
+                return self._run_plan(plan, commands.is_bg(texts[0]))
+        text = " ".join(texts)
+        if kind == "voice":
+            if first:
+                note = ""
+                if self.local_done.get(d):
+                    note = "(Already done without you from this dictation: " + "; ".join(
+                        f"«{t}»" for t in self.local_done[d]) + ".) "
+                # A dictation that has already ended is a whole request.
+                text = note + text if d in self.ended else "[speaking] " + note + text
+            else:
+                text = "[more] " + text
+        self.started.add(d)
+        reply = self._ask_model(text)
+        agent = self.code_agent if self.settings.effective_backend() == "subscription" else self.agent
+        if d in self.req_log and agent is not None:
+            self.req_log[d]["did"] += list(getattr(agent, "actions", []))
+        return reply
 
     def _explain_error(self, e: Exception) -> str:
         try:
@@ -649,16 +944,16 @@ class Airglide(QObject):
     def _can_open(self, name: str) -> bool:
         return desktop.find_app(name) is not None or desktop.find_window(name) is not None
 
-    def _handle(self, text: str) -> str:
-        plan = commands.parse(text, self._can_open)
-        if plan is not None:
-            return self._run_plan(plan, commands.is_bg(text))
+    def _ask_model(self, text: str) -> str:
         if self.settings.effective_backend() == "subscription":
             from .claude_code import CodeAgent
             if self.code_agent is None:
                 self.code_agent = CodeAgent(self.settings, lambda: self.target)
             self.code_agent.settings = self.settings
-            return self.code_agent.run(text, self.bridge.status.emit)
+            def answered(t):
+                if t and t.strip().strip(".…").upper() != WAITING:
+                    self.bridge.status.emit(t)
+            return self.code_agent.run(text, self.bridge.status.emit, on_answer=answered)
         key = config.get_api_key()
         if not key:
             loose = commands.parse(text)
@@ -686,6 +981,7 @@ class Airglide(QObject):
             threading.Thread(target=self.code_agent.warm, daemon=True).start()
 
     def new_conversation(self):
+        _safe(history.clear)
         if self.agent:
             self.agent.reset()
         if self.code_agent:
@@ -802,9 +1098,12 @@ class Airglide(QObject):
         if not self.bar.isVisible():
             self.bar.show()
             self._place(activate=False)
-        if self.settings.speak_replies:
+        if self.settings.speak_replies and not self.bar.listening:
             self.speaker.say(text)
-        self.autohide.start(max(8000, min(30000, len(text) * 90)))
+        if self.voice:   # they are not looking at the bar: show the answer briefly, then get out of the way
+            self.autohide.start(max(3500, min(12000, len(text) * 60)))
+        else:
+            self.autohide.start(max(8000, min(30000, len(text) * 90)))
 
     # ----------------------------------------------------------- menu
     def open_settings(self):

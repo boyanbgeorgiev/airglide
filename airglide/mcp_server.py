@@ -52,6 +52,14 @@ TOOLS = [
     ("confirm_with_user", "Ask the person to approve a consequential action first (sending, deleting, buying, submitting, closing unsaved work, changing settings). Returns 'approved' or 'declined'.",
      _obj({"question": {"type": "string"}}, ["question"])),
     ("wait", "Wait for something to load.", _obj({"seconds": {"type": "number", "maximum": 15}}, ["seconds"])),
+    ("laptop_context", "What is going on on the laptop: open windows, T3 Code projects (with paths and git state) and recent T3 Code threads, recently used files. Call it when a request refers to their projects, recent work or files, instead of hunting on screen.",
+     _obj({}, [])),
+    ("t3_start_task", "Hand a coding task to T3 Code (the person's coding-agent app) as a new thread in one of its projects. Asks the person first. Use for real code work in a project rather than doing it through the screen.",
+     _obj({"project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
+           "message": {"type": "string", "description": "The task for the coding agent, self-contained"}}, ["project", "message"])),
+    ("t3_send", "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Asks the person first.",
+     _obj({"thread": {"type": "string", "description": "Thread title or id from laptop_context"},
+           "message": {"type": "string"}}, ["thread", "message"])),
 ]
 
 
@@ -74,22 +82,32 @@ class _LazyInput:
 
 
 def make_executor() -> Executor:
-    app = kwin.app_proxy()
     w, h = desktop.desktop_size()
+    proxy = []
 
-    def status(t):
+    def app():
+        # The bar may start after this server, or be restarted: look it up when needed.
+        if not proxy:
+            proxy.append(kwin.app_proxy())
+        return proxy[0]
+
+    def ask(fn, fallback):
         try:
-            app.status(t)
+            return fn(app())
         except Exception:
-            pass
+            proxy.clear()
+            return fallback() if callable(fallback) else fallback
+
+    def focus_target():
+        return ask(lambda a: json.loads(str(a.focusTarget())), lambda: kwin.active_window())
 
     env = Env(
         vin=_LazyInput(w, h), desktop_w=w, desktop_h=h,
-        status=status,
-        confirm=lambda q: bool(app.confirm(q, timeout=600)),
-        point=lambda x, y, label: app.point(x, y, label),
-        focus_target=lambda: json.loads(str(app.focusTarget())),
-        target_info=lambda: json.loads(str(app.targetInfo())),
+        status=lambda t: ask(lambda a: a.status(t), None),
+        confirm=lambda q: bool(ask(lambda a: a.confirm(q, timeout=600), False)),   # no bar: don't
+        point=lambda x, y, label: ask(lambda a: a.point(x, y, label), None),
+        focus_target=focus_target,
+        target_info=lambda: ask(lambda a: json.loads(str(a.targetInfo())), None),
     )
     # Risky keys are confirmed here too; the model is also told to ask first.
     return Executor(env, confirm_risky=True, max_edge=MAX_EDGE)
