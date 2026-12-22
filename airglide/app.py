@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from . import commands, config, context, desktop, history, kwin
 from .inputdev import VirtualInput
-from .speech import GroqTranscriber, Listener, Speaker, record_phrase
+from .speech import CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker, record_phrase
 
 BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
@@ -428,7 +428,7 @@ class SettingsDialog(QDialog):
         self.confirm.setChecked(settings.confirm_risky)
         form.addRow("", self.confirm)
         self.stt = QComboBox()
-        self.stt.addItem("Groq (точно, гласът се праща към Groq)", "groq")
+        self.stt.addItem("в облака (Groq, после Cloudflare; гласът се праща там)", "groq")
         self.stt.addItem("само на този компютър", "local")
         self.stt.setCurrentIndex(max(0, self.stt.findData(settings.speech_service)))
         form.addRow("Разпознаване на говор", self.stt)
@@ -436,6 +436,13 @@ class SettingsDialog(QDialog):
         self.groq_key.setEchoMode(QLineEdit.Password)
         self.groq_key.setPlaceholderText("запазен е" if config.get_groq_key() else "gsk_… (console.groq.com/keys)")
         form.addRow("Groq API ключ", self.groq_key)
+        self.cf_account = QLineEdit(settings.cloudflare_account)
+        self.cf_account.setPlaceholderText("Account ID (dash.cloudflare.com → AI → Workers AI)")
+        form.addRow("Cloudflare Account ID", self.cf_account)
+        self.cf_token = QLineEdit()
+        self.cf_token.setEchoMode(QLineEdit.Password)
+        self.cf_token.setPlaceholderText("запазен е" if config.get_cloudflare_token() else "Workers AI API токен")
+        form.addRow("Cloudflare токен", self.cf_token)
         self.whisper = QComboBox()
         self.whisper.addItems(["tiny", "base", "small", "medium"])
         self.whisper.setCurrentText(settings.whisper_model)
@@ -484,9 +491,12 @@ class SettingsDialog(QDialog):
         s.voice_language = self.lang.currentData()
         s.voice_stream = self.stream.isChecked()
         s.silence_stop = float(self.silence.currentData())
+        s.cloudflare_account = self.cf_account.text().strip()
         s.save()
         if self.groq_key.text().strip():
             config.set_groq_key(self.groq_key.text())
+        if self.cf_token.text().strip():
+            config.set_cloudflare_token(self.cf_token.text())
         if self.key.text().strip():
             return config.set_api_key(self.key.text())
         return None
@@ -794,9 +804,16 @@ class Airglide(QObject):
     def _make_listener(self) -> Listener:
         s = self.settings
         cloud = None
-        key = config.get_groq_key() if s.speech_service == "groq" else None
-        if key:
-            cloud = GroqTranscriber(key, s.groq_model, s.voice_language)
+        if s.speech_service == "groq":
+            services = []
+            key = config.get_groq_key()
+            if key:
+                services.append(GroqTranscriber(key, s.groq_model, s.voice_language))
+            token = config.get_cloudflare_token()
+            if token and s.cloudflare_account:
+                services.append(CloudflareTranscriber(s.cloudflare_account, token, s.voice_language))
+            if services:
+                cloud = services[0] if len(services) == 1 else CloudChain(services)
         listener = Listener(s.whisper_model, s.voice_language, cloud=cloud)
         from . import voice
         listener.vocabulary = ", ".join(voice.parse_words(s.my_words) + [_safe(context.vocabulary) or ""])
@@ -1523,8 +1540,11 @@ class Airglide(QObject):
         else:
             row(False, "Гласов отпечатък: няма (⋯ → Настрой гласа ми…)")
         if self.settings.speech_service == "groq":
-            row(self.listener.cloud is not None, "Точно разпознаване: Groq " + self.settings.groq_model
-                + ("" if self.listener.cloud else " — добави Groq ключ в Настройки"))
+            row(bool(config.get_groq_key()), "Разпознаване: Groq " + self.settings.groq_model
+                + ("" if config.get_groq_key() else " — добави Groq ключ в Настройки"))
+            cf = bool(config.get_cloudflare_token() and self.settings.cloudflare_account)
+            row(cf, "Резерва след лимита на Groq: Cloudflare Workers AI" if cf else
+                "Резерва след лимита на Groq: няма (Cloudflare в Настройки), иначе локален small")
         from .claude_code import logged_in
         backend = self.settings.effective_backend()
         if backend == "subscription":

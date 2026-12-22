@@ -40,7 +40,47 @@ class RecognitionCleanupTest(unittest.TestCase):
         self.assertEqual(l.transcribe(b"\0" * 32000), "Това е моят акаунт, сега.")
         self.assertEqual(len(prompts), 2)
         self.assertTrue(prompts[1].startswith(speech.BULGARIAN_ANCHOR))
-        self.assertEqual(l.engine, "groq:whisper-large-v3")
+        self.assertEqual(l.engine, "whisper-large-v3")
+
+    def test_chain_falls_through_to_the_next_service(self):
+        class Groq:
+            last_model = "groq/whisper-large-v3"
+            def wait_time(self): return 0.0
+            def __call__(self, pcm, prompt=""): raise RuntimeError("Groq лимитът е изчерпан за момента")
+        class CF:
+            last_model = "cloudflare/whisper-large-v3-turbo"
+            def __call__(self, pcm, prompt=""): return "Скролни надолу."
+        chain = speech.CloudChain([Groq(), CF()])
+        self.assertEqual(chain(b""), "Скролни надолу.")
+        self.assertEqual(chain.last_model, "cloudflare/whisper-large-v3-turbo")
+        self.assertEqual(chain.wait_time(), 0.0)
+
+    def test_chain_prefers_a_service_that_is_free_now(self):
+        used = []
+        class Busy:
+            last_model = "a"
+            def wait_time(self): return 30.0
+            def __call__(self, pcm, prompt=""): used.append("a"); return "a"
+        class Free:
+            last_model = "b"
+            def __call__(self, pcm, prompt=""): used.append("b"); return "b"
+        self.assertEqual(speech.CloudChain([Busy(), Free()])(b""), "b")
+        self.assertEqual(used, ["b"])
+
+    def test_cloudflare_request_and_daily_limit(self):
+        from unittest import mock
+        cf = speech.CloudflareTranscriber("acc123", "tok", "bg")
+        ok = mock.Mock(status_code=200, text="{}")
+        ok.json.return_value = {"success": True, "result": {"text": " Отвори Zen. "}}
+        with mock.patch.object(cf._http, "post", return_value=ok) as post:
+            self.assertEqual(cf(b"\0" * 3200, "Airglide"), "Отвори Zen.")
+        url, body = post.call_args[0][0], post.call_args[1]["json"]
+        self.assertIn("/accounts/acc123/ai/run/@cf/openai/whisper-large-v3-turbo", url)
+        self.assertEqual((body["language"], body["initial_prompt"]), ("bg", "Airglide"))
+        limit = mock.Mock(status_code=429, text="daily free allocation used up")
+        with mock.patch.object(cf._http, "post", return_value=limit), self.assertRaises(RuntimeError):
+            cf(b"\0" * 3200)
+        self.assertGreater(cf.wait_time(), 0)
 
 
 if __name__ == "__main__":

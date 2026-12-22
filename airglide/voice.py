@@ -170,7 +170,7 @@ def accuracy(expected: str, heard: str) -> float:
 # they can be edited or removed in "Настрой гласа ми…".
 DEFAULT_CORRECTIONS = {
     "Недобе": "надолу", "Недоби": "надолу", "Дадол": "надолу", "Дадолу": "надолу",
-    "на дол": "надолу", "Нагорье": "нагоре",
+    "на дол": "надолу", "на Добе": "надолу", "Надобе": "надолу", "Нагорье": "нагоре",
     "SetupR Glide": "Set Up Airglide", "Setup Glide": "Set Up Airglide", "Setup R Glide": "Set Up Airglide",
     "Air Glide": "Airglide", "Airglade": "Airglide", "Еър глайд": "Airglide", "Ейр глайд": "Airglide",
     "Еърглайд": "Airglide", "Ейрглайд": "Airglide", "Skydive": "Airglide", "Скайдайв": "Airglide",

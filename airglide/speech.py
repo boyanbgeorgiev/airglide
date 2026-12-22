@@ -74,6 +74,77 @@ def _clean(text: str) -> str:
     return "" if HALLUCINATIONS.fullmatch(text) else text
 
 
+class CloudflareTranscriber:
+    """Whisper large-v3-turbo on Cloudflare Workers AI: the same model as Groq's turbo, with a
+    free allowance of 10,000 neurons a day (a few hours of audio). The fallback when Groq's
+    daily requests run out."""
+    MODEL = "@cf/openai/whisper-large-v3-turbo"
+
+    def __init__(self, account: str, token: str, language: str = ""):
+        import httpx
+        self.url = f"https://api.cloudflare.com/client/v4/accounts/{account.strip()}/ai/run/{self.MODEL}"
+        self.language = language
+        self.last_model = "cloudflare/whisper-large-v3-turbo"
+        self._blocked_until = 0.0
+        self._http = httpx.Client(timeout=httpx.Timeout(20.0, connect=5.0),
+                                  headers={"Authorization": f"Bearer {token.strip()}"})
+
+    def wait_time(self) -> float:
+        return max(0.0, self._blocked_until - time.time())
+
+    def __call__(self, pcm: bytes, prompt: str = "") -> str:
+        import base64
+        if self.wait_time() > 0:
+            raise RuntimeError("Cloudflare лимитът е изчерпан за днес")
+        body = {"audio": base64.b64encode(_wav(pcm)).decode(), "task": "transcribe",
+                "condition_on_previous_text": False}
+        if self.language:
+            body["language"] = self.language
+        if prompt:
+            body["initial_prompt"] = prompt
+        r = self._http.post(self.url, json=body)
+        if r.status_code in (401, 403):
+            raise RuntimeError("Cloudflare токенът или Account ID не е валиден")
+        if r.status_code == 429 or "allocation" in r.text.lower():
+            # The free neurons are counted per UTC day.
+            now = time.time()
+            self._blocked_until = now - now % 86400 + 86400
+            raise RuntimeError("Cloudflare лимитът е изчерпан за днес")
+        r.raise_for_status()
+        data = r.json()
+        if not data.get("success", True):
+            raise RuntimeError(f"Cloudflare: {data.get('errors')}")
+        return ((data.get("result") or {}).get("text") or "").strip()
+
+
+class CloudChain:
+    """Several speech services in order of preference: the first that is free now does the
+    phrase; if it fails (limit, network), the next one tries."""
+
+    def __init__(self, providers: list):
+        self.providers = providers
+        self.last_model = ""
+
+    @staticmethod
+    def _wait(p) -> float:
+        return p.wait_time() if hasattr(p, "wait_time") else 0.0
+
+    def wait_time(self) -> float:
+        return min(self._wait(p) for p in self.providers)
+
+    def __call__(self, pcm: bytes, prompt: str = "") -> str:
+        errors = []
+        for p in sorted(self.providers, key=lambda p: self._wait(p) > 0):   # stable: keeps preference
+            try:
+                text = p(pcm, prompt)
+            except Exception as e:
+                errors.append(str(e) or type(e).__name__)
+                continue
+            self.last_model = getattr(p, "last_model", "")
+            return text
+        raise RuntimeError("; ".join(errors) or "няма услуга за разпознаване")
+
+
 class GroqTranscriber:
     """Whisper large-v3 on Groq: about a third of a second for a phrase, far better Bulgarian.
 
@@ -140,7 +211,7 @@ class GroqTranscriber:
                 last_error = RuntimeError("Groq лимитът е изчерпан за момента")
                 continue
             r.raise_for_status()
-            self.last_model = model
+            self.last_model = "groq/" + model
             try:
                 self.left[model] = int(r.headers.get("x-ratelimit-remaining-requests", ""))
             except ValueError:
@@ -216,7 +287,7 @@ class Listener:
                     again = self.cloud(pcm, BULGARIAN_ANCHOR + " " + self.vocabulary[:120])
                     if russian_score(again) < russian_score(text):
                         text = again
-                self.engine = "groq:" + getattr(self.cloud, "last_model", "")
+                self.engine = getattr(self.cloud, "last_model", "") or "cloud"
             except Exception as e:
                 self.cloud_error = str(e) or type(e).__name__
         if text is None:

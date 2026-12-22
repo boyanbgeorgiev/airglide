@@ -13,6 +13,7 @@ KEY_FILE = CONFIG_DIR / "api_key"  # only used when no keyring works; mode 0600
 KEYRING_SERVICE = "airglide"
 KEYRING_USER = "anthropic-api-key"
 GROQ_USER = "groq-api-key"
+CLOUDFLARE_USER = "cloudflare-ai-token"
 
 
 @dataclass
@@ -25,6 +26,7 @@ class Settings:
     whisper_model: str = "small"     # local model: tiny, base, small, medium (live preview / offline)
     speech_service: str = "groq"     # "groq" = accurate final text from Groq; "local" = only on this computer
     groq_model: str = "whisper-large-v3"
+    cloudflare_account: str = ""     # Account ID for Workers AI (the speech fallback after Groq)
     voice_language: str = "bg"       # Bulgarian also keeps English words in Latin; "" = detect
     voice_stream: bool = True        # start on each phrase while the person is still talking
     my_words: str = "StampR, T3 Code, Ритъм"   # names to spell right (into Whisper's prompt)
@@ -106,3 +108,11 @@ def get_groq_key() -> str | None:
 
 def set_groq_key(value: str) -> str:
     return _set_secret(GROQ_USER, CONFIG_DIR / "groq_key", value)
+
+
+def get_cloudflare_token() -> str | None:
+    return _get_secret(CLOUDFLARE_USER, "CLOUDFLARE_AI_TOKEN", CONFIG_DIR / "cloudflare_token")
+
+
+def set_cloudflare_token(value: str) -> str:
+    return _set_secret(CLOUDFLARE_USER, CONFIG_DIR / "cloudflare_token", value)
