@@ -74,6 +74,16 @@ def _clean(text: str) -> str:
     return "" if HALLUCINATIONS.fullmatch(text) else text
 
 
+def engine_label(engine: str) -> str:
+    """'groq/whisper-large-v3' -> 'Groq · large-v3'; 'local:small' -> 'локален · small'."""
+    if engine.startswith("local:"):
+        return "локален · " + engine.split(":", 1)[1]
+    service, _, model = engine.partition("/")
+    names = {"groq": "Groq", "cloudflare": "Cloudflare"}
+    return f"{names.get(service, service or 'облак')} · {model.removeprefix('whisper-')}" if model else (
+        names.get(service, service) or "облак")
+
+
 class CloudflareTranscriber:
     """Whisper large-v3-turbo on Cloudflare Workers AI: the same model as Groq's turbo, with a
     free allowance of 10,000 neurons a day (a few hours of audio). The fallback when Groq's
@@ -91,6 +101,9 @@ class CloudflareTranscriber:
 
     def wait_time(self) -> float:
         return max(0.0, self._blocked_until - time.time())
+
+    def next_model(self) -> str:
+        return self.last_model
 
     def __call__(self, pcm: bytes, prompt: str = "") -> str:
         import base64
@@ -132,6 +145,11 @@ class CloudChain:
     def wait_time(self) -> float:
         return min(self._wait(p) for p in self.providers)
 
+    def next_model(self) -> str:
+        """The service the next phrase will most likely go to."""
+        p = sorted(self.providers, key=lambda p: self._wait(p) > 0)[0]
+        return p.next_model() if hasattr(p, "next_model") else getattr(p, "last_model", "")
+
     def __call__(self, pcm: bytes, prompt: str = "") -> str:
         errors = []
         for p in sorted(self.providers, key=lambda p: self._wait(p) > 0):   # stable: keeps preference
@@ -171,6 +189,11 @@ class GroqTranscriber:
             self._http.get("https://api.groq.com/openai/v1/models", timeout=5.0)
         except Exception:
             pass
+
+    def next_model(self) -> str:
+        now = time.time()
+        with self._lock:
+            return "groq/" + min(self.models, key=lambda m: (self._free_at(m, now) > now, self.models.index(m)))
 
     def _free_at(self, model: str, now: float) -> float:
         calls = [t for t in self._calls[model] if now - t < 60]
@@ -230,7 +253,7 @@ class Listener:
         self.corrections: dict[str, str] = {}   # Whisper's usual mistakes for their voice -> fixes
         self.voice_check = None     # voice.VoiceCheck: skip phrases that aren't their voice
         self.save_to = None         # path for the last dictation's audio (spoken parts only)
-        self.engine = ""            # what recognised the last phrase: "groq:<model>" or "local:<size>"
+        self.engine = ""            # what recognised the last phrase: "groq/<model>", "cloudflare/<model>" or "local:<size>"
         self.last_voice = 0.0       # when speech was last heard (time.time())
         self.mid_phrase = False     # speech recorded but not yet cut into a phrase
         self._put = self._done = 0  # phrases cut / phrases recognised (or skipped)
@@ -299,6 +322,17 @@ class Listener:
             text = apply(text, self.corrections)
         return text
 
+    def engine_now(self) -> str:
+        """What recognised the last phrase, or else what the next one will most likely use."""
+        if self.engine:
+            return self.engine
+        if self.cloud is not None:
+            try:
+                return self.cloud.next_model() if hasattr(self.cloud, "next_model") else "cloud"
+            except Exception:
+                pass
+        return "local:" + str(self.model_size)
+
     @property
     def recognising(self) -> bool:
         """Speech that has not yet come out as text (being spoken, cut or transcribed)."""
@@ -315,6 +349,7 @@ class Listener:
         self._discard = False
         self.cloud_error = ""
         self.last_voice, self.mid_phrase, self._put, self._done = time.time(), False, 0, 0
+        self.engine = ""   # a new dictation: show what it will use until a phrase says otherwise
         cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
         if not shutil.which("pw-record"):
             cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]

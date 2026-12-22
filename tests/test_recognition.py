@@ -85,3 +85,24 @@ class RecognitionCleanupTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EngineLabelTest(unittest.TestCase):
+    def test_labels(self):
+        self.assertEqual(speech.engine_label("groq/whisper-large-v3"), "Groq · large-v3")
+        self.assertEqual(speech.engine_label("cloudflare/whisper-large-v3-turbo"), "Cloudflare · large-v3-turbo")
+        self.assertEqual(speech.engine_label("local:small"), "локален · small")
+
+    def test_engine_now_before_and_after_a_phrase(self):
+        g = speech.GroqTranscriber("k", "whisper-large-v3", "bg")
+        l = speech.Listener("small", "bg", g)
+        self.assertEqual(l.engine_now(), "groq/whisper-large-v3")
+        g._blocked["whisper-large-v3"] = 1e12          # out for the day
+        self.assertEqual(l.engine_now(), "groq/whisper-large-v3-turbo")
+        g._blocked["whisper-large-v3-turbo"] = 1e12
+        cf = speech.CloudflareTranscriber("a", "t", "bg")
+        l.cloud = speech.CloudChain([g, cf])
+        self.assertEqual(l.engine_now(), "cloudflare/whisper-large-v3-turbo")
+        self.assertEqual(speech.Listener("small", "bg", None).engine_now(), "local:small")
+        l.engine = "groq/whisper-large-v3"
+        self.assertEqual(l.engine_now(), "groq/whisper-large-v3")

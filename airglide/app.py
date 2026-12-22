@@ -21,7 +21,8 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 
 from . import commands, config, context, desktop, history, kwin
 from .inputdev import VirtualInput
-from .speech import CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker, record_phrase
+from .speech import (CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker, engine_label,
+                     record_phrase)
 
 BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
@@ -217,11 +218,12 @@ class Bar(QWidget):
     def set_reply(self, text: str, color: str = "#eef1ff"):
         self.set_lines([(text, color)] if text else [], follow_end=False)
 
-    def set_lines(self, lines: list[tuple[str, str]], follow_end: bool = True):
-        """Show separate lines (text, colour), each wrapped on its own; '' hides the text area."""
+    def set_lines(self, lines: list[tuple], follow_end: bool = True):
+        """Show separate lines (text, colour[, font px]), each wrapped on its own; '' hides the text area."""
         html = "".join(
-            f'<div style="color:{color}; font-size:13px; margin-bottom:3px">{_wrappable(text)}</div>'
-            for text, color in lines if text)
+            f'<div style="color:{line[1]}; font-size:{line[2] if len(line) > 2 else 13}px; '
+            f'margin-bottom:3px">{_wrappable(line[0])}</div>'
+            for line in lines if line[0])
         bar = self.scroll.verticalScrollBar()
         at_end = bar.value() >= bar.maximum() - 4
         self.reply.setText(html)
@@ -1011,9 +1013,9 @@ class Airglide(QObject):
         elif self.bar.listening:
             lines.append((f"Слушам… {TALK_KEY} или ● спира микрофона" if not self.settings.silence_stop
                           else f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)", "#ff9aa6"))
-        engine = getattr(self.listener, "engine", "") if self.listener else ""
-        if self.bar.listening and engine.startswith("local"):
-            why = self.listener.cloud_error or "няма Groq"
+        engine = _safe(self.listener.engine_now) if self.listener else ""
+        if engine and engine.startswith("local") and self.bar.listening:
+            why = self.listener.cloud_error or "няма облачна услуга"
             lines.append((f"⚠ разпознавам локално ({why}) — по-неточно", "#ffb86b"))
         if self.live_status:
             lines.append(("→ " + self.live_status[:600], "#eef1ff" if not self.live_status.endswith("…")
@@ -1021,7 +1023,16 @@ class Airglide(QObject):
         queued = len({e["id"] for e in self.pending if e["id"] != self.cur_id})
         if queued:
             lines.append((f"на опашка: {queued}", "#ffd88a"))
+        if engine:
+            # Which speech model is in use, small and quiet at the end.
+            lines.append((f"🎙 {engine_label(engine)}", "#ffb86b" if engine.startswith("local") else "#7d86a8", 11))
+            self._show_engine(engine)
         self.bar.set_lines(lines, follow_end=True)
+
+    def _show_engine(self, engine: str):
+        if engine != getattr(self, "_engine_shown", None):
+            self._engine_shown = engine
+            self.tray.setToolTip(f"Airglide — Meta+Alt+G\nГлас: {engine_label(engine)}")
 
     def _on_status(self, text: str):
         if text.strip().strip(".…").upper() == WAITING:
