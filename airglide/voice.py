@@ -4,9 +4,9 @@
   the CPU, ~0.15 s a phrase) turns a phrase into a 256-number vector. The person reads a few
   sentences once; their average vector is the profile. During dictation a phrase that does not
   sound like them (TV, other people) is skipped. Everything stays on this computer.
-- Their words (StampR, T3 Code, Ритъм…) go into Whisper's prompt so it spells them right.
+- Their words (project and app names…) go into Whisper's prompt so it spells them right.
 - Corrections: what Whisper heard against what they actually read shows its usual mistakes
-  for their voice ("Стампер" for "StampR"); those are fixed in every later transcript. They
+  for their voice ("Т3 код" for "T3 Code"); those are fixed in every later transcript. They
   can also be added by hand.
 """
 from __future__ import annotations
@@ -31,9 +31,9 @@ RATE = 16000
 MIN_CHECK_SECONDS = 0.8     # shorter phrases ("да") are too short to judge: let them through
 
 SENTENCES = [
-    "Отвори Zen и влез в StampR.",
-    "Пусни нова задача в T3 Code за проекта toplo v2.",
-    "Добави в Ритъм задача за утре в десет часа.",
+    "Отвори Zen и влез в YouTube.",
+    "Пусни нова задача в T3 Code за проекта Airglide.",
+    "Добави в календара среща за утре в десет часа.",
     "Open the settings and change the language to English.",
     "Направи нов branch и commit-ни промените в GitHub.",
     "Изпрати съобщение на Иван във Viber, че закъснявам с пет минути.",
@@ -51,19 +51,19 @@ SENTENCES = [
     "Скролни нагоре до началото и маркирай целия текст.",
     # Numbers, dates, codes.
     "Кодът е едно, осем, пет, пет, три, нула. Телефонът е нула осемстотин осемдесет и девет.",
-    "Сложи среща в Ритъм за петък, двадесет и седми декември, в четиринадесет и тридесет.",
+    "Сложи среща в календара за петък, двадесет и седми декември, в четиринадесет и тридесет.",
     # Mixed Bulgarian and English, as in work on code.
     "Deploy-ни последния build и провери логовете в терминала.",
     "Отвори pull request-а в GitHub и виж дали тестовете минават.",
     "Can you open the developer console and check the account details?",
     "Качи иконата и screenshot-ите в App Store Connect.",
-    # Their projects and apps.
-    "В StampR провери сертификата и времевия печат от B-Trust.",
-    "Отвори проекта toplo v2 и пусни нова задача за Android версията.",
+    # Projects and apps.
+    "Отвори Notion и провери задачите за тази седмица в Jira.",
+    "Отвори проекта Airglide и пусни нова задача за Android версията.",
 ]
 # Words they say all the time: mistakes on these are learned too, not only on "my words".
-COMMAND_WORDS = ["Airglide", "надолу", "нагоре", "скролни", "таба", "Zen", "ChatGPT", "T3 Code", "StampR",
-                 "Gmail", "Viber", "Google Play", "GitHub", "агента", "Ритъм", "B-Trust", "toplo"]
+COMMAND_WORDS = ["Airglide", "надолу", "нагоре", "скролни", "таба", "Zen", "ChatGPT", "T3 Code",
+                 "Gmail", "Viber", "Google Play", "GitHub", "агента", "Notion", "Jira", "Safari", "Chrome"]
 
 
 def sentences(my_words: list[str]) -> list[str]:
@@ -220,7 +220,6 @@ DEFAULT_CORRECTIONS = {
     "SetupR Glide": "Set Up Airglide", "Setup Glide": "Set Up Airglide", "Setup R Glide": "Set Up Airglide",
     "Air Glide": "Airglide", "Airglade": "Airglide", "Еър глайд": "Airglide", "Ейр глайд": "Airglide",
     "Еърглайд": "Airglide", "Ейрглайд": "Airglide", "Skydive": "Airglide", "Скайдайв": "Airglide",
-    "Stumper": "StampR", "Stamper": "StampR", "Стампър": "StampR", "Стампер": "StampR",
     "Т3 Code": "T3 Code", "Т3": "T3", "Ти три код": "T3 Code", "T3 Код": "T3 Code",
     "аккаунт": "акаунт", "аккаунта": "акаунта", "аккаунтът": "акаунтът", "аккаунти": "акаунти",
     "скрони": "скролни", "скромнеш": "скролнеш", "скръвам": "скролвам", "скрол ни": "скролни",

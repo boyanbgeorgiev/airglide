@@ -562,10 +562,10 @@ class VoiceSetupDialog(QDialog):
                        "лаптопа; само текстът се разпознава от Groq, както при диктовка.")
         intro.setWordWrap(True)
         self.words = QLineEdit(settings.my_words)
-        self.words.setPlaceholderText("StampR, T3 Code, Ритъм…")
+        self.words.setPlaceholderText("T3 Code, имената на проектите ти…")
         self.words.editingFinished.connect(self._refresh_sentences)
         self.fixes = QPlainTextEdit(voice.format_corrections(voice.load_corrections()))
-        self.fixes.setPlaceholderText("Стампер → StampR\nТ3 код → T3 Code")
+        self.fixes.setPlaceholderText("Т3 код → T3 Code\nЕър глайд → Airglide")
         self.fixes.setFixedHeight(90)
         self.only_mine = QCheckBox("Слушай само моя глас (пропускай чужди гласове)")
         self.only_mine.setChecked(settings.only_my_voice)
@@ -1738,6 +1738,8 @@ def main(argv: list[str]) -> int:
         # Already running: hand the command over.
         if cmd == "background":
             return 0
+        if cmd == "open":   # the Mac app opened again (Finder, Spotlight): show the bar
+            cmd = "show"
         return 0 if kwin.send_command(cmd if cmd in ("toggle", "talk", "show", "quit") else "show") else 1
     if cmd == "quit":
         return 0

@@ -29,7 +29,7 @@ class Settings:
     cloudflare_account: str = ""     # Account ID for Workers AI (the speech fallback after Groq)
     voice_language: str = "bg"       # Bulgarian also keeps English words in Latin; "" = detect
     voice_stream: bool = False       # True: act on each phrase while they talk; False: after the mic stops
-    my_words: str = "StampR, T3 Code, Ритъм"   # names to spell right (into Whisper's prompt)
+    my_words: str = "T3 Code"   # names to spell right (into Whisper's prompt)
     only_my_voice: bool = True       # with a voice profile: skip phrases in other voices
     send_pause: float = 4.0          # while dictating, messages are sent only after this much quiet (or the mic is off)
     follow_up: bool = True           # after a spoken request is done, listen again for a few seconds
