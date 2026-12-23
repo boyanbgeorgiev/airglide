@@ -378,11 +378,11 @@ class Listener:
             if not self.voice_check:
                 return True
             try:
-                ok = self.voice_check.accept(pcm)
+                ok, score = self.voice_check.check(pcm, lenient=not give_up)
             except Exception:
                 return True
             if not ok and on_rejected:
-                on_rejected()
+                on_rejected(score)
             return ok
 
         def worker():

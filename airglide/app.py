@@ -562,6 +562,7 @@ class VoiceSetupDialog(QDialog):
         self.fixes.setFixedHeight(90)
         self.only_mine = QCheckBox("Слушай само моя глас (пропускай чужди гласове)")
         self.only_mine.setChecked(settings.only_my_voice)
+        self.only_mine.toggled.connect(self._only_mine_toggled)   # applies at once, even without Save
         form = QFormLayout()
         form.addRow("Моите думи", self.words)
         form.addRow("Поправки", self.fixes)
@@ -703,6 +704,10 @@ class VoiceSetupDialog(QDialog):
             return
         self.apply()
         self.accept()
+
+    def _only_mine_toggled(self, on: bool):
+        self.settings.only_my_voice = on
+        self.settings.save()
 
     def apply(self):
         self.voice.save_corrections(self.voice.parse_corrections(self.fixes.toPlainText()))
@@ -1038,8 +1043,9 @@ class Airglide(QObject):
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
                                        on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence,
                                        give_up=give_up,
-                                       on_rejected=lambda: self.bridge.status.emit(
-                                           "↷ пропуснах фраза, която не звучи като твоя глас"))
+                                       on_rejected=lambda score: self.bridge.status.emit(
+                                           f"↷ пропуснах фраза, която не звучи като твоя глас ({score:.2f})"
+                                           " — изключва се в „Настрой гласа ми…“"))
                 self.bridge.heard.emit(text)
             except Exception as e:
                 traceback.print_exc()

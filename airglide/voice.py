@@ -116,6 +116,17 @@ class Embedder:
         return e / (np.linalg.norm(e) or 1.0)
 
 
+# Phrases read in one quiet sitting score 0.8-0.95 against each other, but the same person
+# dictating later (other room, other mic distance, a short phrase) often scores only 0.4-0.5.
+# Other people mostly stay under 0.3, so the bar sits there whatever the setup scores were.
+MAX_THRESHOLD = 0.38
+LENIENT_DROP = 0.15     # when they pressed the hotkey themselves, they are the one talking
+
+
+def threshold_for(own: list[float]) -> float:
+    return round(float(np.clip(min(own) - 0.4, 0.28, MAX_THRESHOLD)), 3)
+
+
 def build_profile(embeddings: list[np.ndarray]) -> dict:
     """Average voice print, and a threshold from how alike their own phrases are."""
     E = np.stack(embeddings)
@@ -125,8 +136,7 @@ def build_profile(embeddings: list[np.ndarray]) -> dict:
     for i in range(len(E)):
         others = np.delete(E, i, axis=0).mean(axis=0)
         own.append(float(E[i] @ (others / np.linalg.norm(others))))
-    # Other people usually score under 0.4; leave room below their own weakest phrase.
-    threshold = float(np.clip(min(own) - 0.15, 0.35, 0.6))
+    threshold = threshold_for(own)
     return {"embedding": mean.round(6).tolist(), "threshold": round(threshold, 3),
             "own_scores": [round(x, 3) for x in own]}
 
@@ -146,16 +156,23 @@ class VoiceCheck:
     def __init__(self):
         p = json.loads(PROFILE_FILE.read_text())
         self.profile = np.array(p["embedding"], dtype=np.float32)
-        self.threshold = float(p["threshold"])
+        self.threshold = min(float(p["threshold"]), MAX_THRESHOLD)   # older profiles were stricter
         self._embed = Embedder()
 
     def score(self, pcm: bytes) -> float:
         return float(self._embed(pcm) @ self.profile)
 
-    def accept(self, pcm: bytes) -> bool:
+    def accept(self, pcm: bytes, lenient: bool = False) -> bool:
+        return self.check(pcm, lenient)[0]
+
+    def check(self, pcm: bytes, lenient: bool = False) -> tuple[bool, float | None]:
+        """(accepted, score). lenient: the mic was turned on by them, not by itself."""
         if len(pcm) / (2 * RATE) < MIN_CHECK_SECONDS:
-            return True
-        return self.score(pcm) >= self.threshold
+            return True, None
+        score = self.score(pcm)
+        bar = max(0.2, self.threshold - LENIENT_DROP) if lenient else self.threshold
+        print(f"voice check: {score:.2f} (needs {bar:.2f})", flush=True)
+        return score >= bar, score
 
 
 # ---------------------------------------------------------------- corrections
