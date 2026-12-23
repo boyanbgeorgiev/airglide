@@ -41,10 +41,22 @@ jobs:
           pgrep -fl Airglide
           ~/.local/bin/airglide show; echo "show -> $?"
           sleep 4
-          ~/Applications/Airglide.app/Contents/MacOS/Airglide -c "from airglide import kwin; print([(w['app'], w['title'], w['x'], w['y'], w['w'], w['h']) for w in kwin.windows() if w['app'] == 'airglide'])"
+          ~/Applications/Airglide.app/Contents/MacOS/Airglide -c "
+          import Quartz
+          ws = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, 0)
+          bar = [dict(w['kCGWindowBounds']) for w in ws if w.get('kCGWindowOwnerName') == 'Airglide']
+          print('Airglide windows on screen:', bar)
+          assert bar, 'the bar is not on screen'
+          "
           screencapture -x /tmp/screen.png || true
           ~/.local/bin/airglide quit; echo "quit -> $?"
           sleep 2; pgrep -fl Airglide || echo "stopped"
+      - name: Install again, the way a friend does (curl | bash, source from GitHub)
+        if: github.ref == 'refs/heads/main'
+        run: |
+          cd "$RUNNER_TEMP"
+          AIRGLIDE_NO_MODELS=1 AIRGLIDE_NO_START=1 bash < "$GITHUB_WORKSPACE/install-mac.sh"
+          ~/Applications/Airglide.app/Contents/MacOS/Airglide -c "import airglide, os; print(airglide.__file__); assert 'Resources/app' in airglide.__file__"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
