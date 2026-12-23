@@ -28,6 +28,7 @@ BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
 BAR_WIDTH = 540
 BAR_TOP = 60          # default distance from the top of the screen: below the title bars
+FOLLOW_UP_WAIT = 8.0     # after an answer the mic listens again this long for a next request
 TEXT_MAX_SHARE = 0.55   # the text area grows up to this share of the screen height, then scrolls
 QT_META, QT_ALT, QT_SPACE = 0x10000000, 0x08000000, 0x20
 # action -> (name, keys, earlier default keys that get moved to the new ones)
@@ -458,6 +459,9 @@ class SettingsDialog(QDialog):
         self.stream = QCheckBox("Започвай още докато говоря")
         self.stream.setChecked(settings.voice_stream)
         form.addRow("", self.stream)
+        self.follow = QCheckBox("След отговор слушай пак (8 s) за следващото")
+        self.follow.setChecked(settings.follow_up)
+        form.addRow("", self.follow)
         self.silence = QComboBox()
         for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 2 s тишина", 2.0),
                          ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0)):
@@ -492,6 +496,7 @@ class SettingsDialog(QDialog):
         s.speech_service = self.stt.currentData()
         s.voice_language = self.lang.currentData()
         s.voice_stream = self.stream.isChecked()
+        s.follow_up = self.follow.isChecked()
         s.silence_stop = float(self.silence.currentData())
         s.cloudflare_account = self.cf_account.text().strip()
         s.save()
@@ -725,6 +730,7 @@ class Airglide(QObject):
         self.local_done: dict[int, list[str]] = {}   # what ran without the model, per request
         self.req_log: dict[int, dict] = {}            # for the history
         self.heard: list[str] = []         # phrases of the current dictation
+        self.follow_text = ""              # the answer a follow-up dictation listens after
         self._phrase_count = 0             # phrases heard so far (all dictations), for send checks
         self._last_phrase_at = 0.0
         self.live_status = ""
@@ -938,8 +944,9 @@ class Airglide(QObject):
             self.autohide.start(3000)
 
     def _maybe_hide(self):
-        if self.bar.busy or self.bar.listening or self.working or self.bar.question_box.isVisible():
-            return
+        if (self.bar.busy or self.bar.listening or self.working or self.pending
+                or self.bar.question_box.isVisible()):
+            return   # never while a task is still running or waiting to run
         if self.bar.underMouse():
             self._hide_pending = True   # hide once the pointer leaves
             return
@@ -962,6 +969,24 @@ class Airglide(QObject):
         if self.bar.listening:
             self.finish_talking()
             return
+        self._listen()
+
+    def _maybe_follow_up(self, answer: str, tries: int = 0):
+        """The spoken request is done: listen again, with the answer still on show, so they can
+        answer a question or say the next thing. Silence for FOLLOW_UP_WAIT s ends it."""
+        if not self.settings.follow_up or self.cancel.is_set() or not self.bar.isVisible():
+            return
+        if self.bar.listening or self.working or self.pending or self.bar.question_box.isVisible():
+            return
+        if self.speaker.speaking:   # don't record our own voice reading the answer
+            if tries < 200:
+                QTimer.singleShot(300, lambda: self._maybe_follow_up(answer, tries + 1))
+            return
+        self._listen(follow_up=answer)
+
+    def _listen(self, follow_up: str = ""):
+        """Start a dictation; follow_up = the answer it follows (then silence ends it quickly)."""
+        self.follow_text = follow_up
         self.autohide.stop()
         if not self.bar.isVisible():
             # Show without taking the focus: their app keeps it, and the bar can hide by itself.
@@ -980,11 +1005,13 @@ class Airglide(QObject):
         self._show_live()
         listener = self.listener
         silence = self.settings.silence_stop
+        give_up = FOLLOW_UP_WAIT if follow_up else 0.0
 
         def run():
             try:
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
                                        on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence,
+                                       give_up=give_up,
                                        on_rejected=lambda: self.bridge.status.emit(
                                            "↷ пропуснах фраза, която не звучи като твоя глас"))
                 self.bridge.heard.emit(text)
@@ -1010,6 +1037,9 @@ class Airglide(QObject):
         lines = []
         if heard:
             lines.append(("„" + heard + "“", "#ffd0d6" if self.bar.listening else "#c9cde0"))
+        elif self.bar.listening and getattr(self, "follow_text", ""):
+            lines.append((self.follow_text, "#eef1ff"))   # the answer stays readable
+            lines.append((f"Слушам — кажи още нещо или замълчи (спирам след {FOLLOW_UP_WAIT:.0f} s)", "#ff9aa6"))
         elif self.bar.listening:
             lines.append((f"Слушам… {TALK_KEY} или ● спира микрофона" if not self.settings.silence_stop
                           else f"Слушам… спирам сам, когато замълчиш ({TALK_KEY} — веднага)", "#ff9aa6"))
@@ -1157,6 +1187,7 @@ class Airglide(QObject):
     def stop(self):
         """■ / Esc / "стоп": stop the current request, the queue and the recording."""
         self.cancel.set()
+        self.follow_text = ""
         with self.work_lock:
             self.pending.clear()
             self.waiting_id = None
@@ -1196,6 +1227,8 @@ class Airglide(QObject):
                 traceback.print_exc()
                 reply = self._explain_error(e)
             waiting = reply.strip().strip(".…").upper() == WAITING
+            if waiting:
+                self.bridge.status.emit("")   # it stopped working: no "Мисля…" left behind
             with self.work_lock:
                 if waiting:
                     if d in self.done_sent and d in self.ended:
@@ -1240,6 +1273,10 @@ class Airglide(QObject):
 
     def _on_done(self, reply: str):
         self.bar.set_busy(False)
+        if self.live_status.endswith("…"):   # "Мисля…", "Гледам екрана…": nothing is running any more
+            self.live_status = ""
+            if self.bar.listening:
+                self._show_live()
         self._wrap_up()
 
     def _wrap_up(self):
@@ -1252,11 +1289,19 @@ class Airglide(QObject):
             self.replies.clear()
         reply = "\n".join(a for a in answers if a)
         self.live_status = ""
+        follow, self.follow_text = getattr(self, "follow_text", ""), ""
+        if follow and not self.heard:   # the follow-up mic went unused: back to the answer, then away
+            self.bar.set_reply(follow)
+            self.autohide.start(4000)
+            return
         if self.voice and not reply:
             self.bar.set_reply("Не чух нищо." if not self.heard else "Готово.", "#aab3d6")
             self.autohide.start(2500)
             return
         self._on_reply(reply or "Готово.")
+        if self.voice and self.heard and not self.cancel.is_set():
+            answer = reply or "Готово."
+            QTimer.singleShot(400, lambda: self._maybe_follow_up(answer))
 
     def _handle(self, d: int, kind: str, texts: list[str]) -> str:
         first = d not in self.started

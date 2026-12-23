@@ -114,3 +114,23 @@ class EngineLabelTest(unittest.TestCase):
         self.assertEqual(speech.Listener("small", "bg", None).engine_now(), "local:small")
         l.engine = "groq/whisper-large-v3"
         self.assertEqual(l.engine_now(), "groq/whisper-large-v3")
+
+
+class GiveUpTest(unittest.TestCase):
+    def test_follow_up_mic_stops_when_nobody_talks(self):
+        import os, tempfile, time
+        d = tempfile.mkdtemp()
+        fake = os.path.join(d, "pw-record")
+        with open(fake, "w") as f:   # a silent microphone
+            f.write("#!/bin/sh\nexec python3 -c \"import sys,time\nwhile True:\n"
+                    "    sys.stdout.buffer.write(bytes(3200)); sys.stdout.flush(); time.sleep(0.1)\"\n")
+        os.chmod(fake, 0o755)
+        old = os.environ["PATH"]
+        os.environ["PATH"] = d + os.pathsep + old
+        try:
+            l = speech.Listener("small", "bg", lambda pcm, p: "x")
+            t0 = time.time()
+            self.assertEqual(l.listen(give_up=1.0), "")
+            self.assertLess(time.time() - t0, 4.0)
+        finally:
+            os.environ["PATH"] = old

@@ -351,8 +351,10 @@ class Listener:
         return self.mid_phrase or self._put > self._done
 
     def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
-               max_seconds: float = 3600.0, on_rejected=None) -> str:
+               max_seconds: float = 3600.0, on_rejected=None, give_up: float = 0.0) -> str:
         """Record until stop() or silence_stop seconds of quiet after speech (0 = only stop()).
+
+        give_up > 0: also stop if nobody has started talking after that many seconds.
 
         on_phrase(text) gets each new piece of text as soon as it is recognised.
         Returns the whole text ('' if discarded or nothing was said).
@@ -487,6 +489,8 @@ class Listener:
                 self.mid_phrase = heard_in_phrase
                 if silence_stop and heard_any and now - last_loud >= silence_stop:
                     break   # they are done
+                if give_up and not heard_any and now - started >= give_up:
+                    break   # a follow-up nobody used
                 if silence_stop and not heard_any and now - started >= max(NOTHING_HEARD, silence_stop):
                     break   # nobody is talking
         finally:
@@ -566,6 +570,10 @@ class Speaker:
         clean = re.sub(r"[*_`#>]", "", text)
         self._proc = subprocess.Popen(["espeak-ng", "-v", voice, "-s", "165", clean],
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @property
+    def speaking(self) -> bool:
+        return bool(self._proc and self._proc.poll() is None)
 
     def stop(self) -> None:
         if self._proc and self._proc.poll() is None:
