@@ -39,11 +39,16 @@ TALK_KEY = "Meta+Space"
 
 WAITING = "WAITING"
 DONE_TAG, NEED_TAG = "[DONE]", "[NEED_INPUT]"
+QUICK_FIRST = 0.35   # a short first phrase is cut after this much quiet (not 0.7 s): plain commands run sooner
 MAX_NUDGES = 3      # times a task that stopped short of its goal is sent on its way again
 CONTINUE = ("[continue] You stopped without [DONE] or [NEED_INPUT], so the goal may not be met yet. Check "
             "where things stand (take a screenshot if needed) and keep working towards the goal: if something "
             "failed, try another way. End with [DONE] when it is finished, or [NEED_INPUT] if you really need "
             "the person.")
+
+
+class NeedModel(Exception):
+    """A command that looked local turned out to need the model (e.g. a button with no name)."""
 
 
 def strip_tags(text: str) -> str:
@@ -480,7 +485,8 @@ class SettingsDialog(QDialog):
         self.follow.setChecked(settings.follow_up)
         form.addRow("", self.follow)
         self.silence = QComboBox()
-        for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 1.5 s тишина", 1.5),
+        for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 1 s тишина", 1.0),
+                         ("след 1.5 s тишина", 1.5),
                          ("след 2 s тишина", 2.0),
                          ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0)):
             self.silence.addItem(label, v)
@@ -752,6 +758,7 @@ class Airglide(QObject):
         self.done_sent: set[int] = set()   # "[done speaking]" went to the model
         self.waiting_id: int | None = None # the model answered WAITING to this request
         self.local_done: dict[int, list[str]] = {}   # what ran without the model, per request
+        self.ahead: set[int] = set()       # dictations the model started reading while they talked
         self.req_log: dict[int, dict] = {}            # for the history
         self.heard: list[str] = []         # phrases of the current dictation
         self.follow_text = ""              # the answer a follow-up dictation listens after
@@ -832,6 +839,9 @@ class Airglide(QObject):
         # Load the speech model in the background so the first "talk" is quick.
         self._load_listener()
         self._warm_model()
+        # Apps fill in their accessibility trees (buttons by name) only while this is on.
+        from . import a11y
+        threading.Thread(target=lambda: _safe(a11y.enable), daemon=True).start()
 
     def _make_listener(self) -> Listener:
         s = self.settings
@@ -1042,7 +1052,7 @@ class Airglide(QObject):
             try:
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
                                        on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence,
-                                       give_up=give_up,
+                                       give_up=give_up, quick_first=QUICK_FIRST,
                                        on_rejected=lambda score: self.bridge.status.emit(
                                            f"↷ пропуснах фраза, която не звучи като твоя глас ({score:.2f})"
                                            " — изключва се в „Настрой гласа ми…“"))
@@ -1129,20 +1139,41 @@ class Airglide(QObject):
         self._last_phrase_at = time.time()
         if self.settings.voice_stream:
             self._dispatch(self.rec_id, "voice", text)
+        else:
+            self._think_ahead(self.rec_id, text)
         self._show_live()
+
+    def _think_ahead(self, d: int, text: str):
+        """Act-when-I-stop mode. A plain command ends the recording at once (it is complete, and
+        runs without the model). Anything else goes to the model now, so it reads, thinks and
+        looks while they finish; whatever it does on the screen waits until the microphone is
+        off (actions.hold_while_speaking)."""
+        if d in self.ahead:
+            self._dispatch(d, "voice", text)
+            return
+        joined = " ".join(self.heard)
+        if commands.parse(joined) is not None:
+            if not self.listener.mid_phrase:
+                self.finish_talking()
+            return
+        self.ahead.add(d)
+        self._dispatch(d, "voice", joined)
 
     def _on_heard(self, text: str):
         """Recording ended (by itself, by hand or cancelled)."""
         if not self.bar.listening:
             return   # cancelled with Esc / ■
         self.bar.set_listening(False)
+        if self.working:
+            self.bar.set_busy(True)   # it was thinking ahead quietly; now it is working
         d, self.rec_id = self.rec_id, None
         err = self.listener.cloud_error
         if err and err != self._cloud_warned:
             self._cloud_warned = err
             self.tray.showMessage("Airglide", f"Groq не отговори ({err}) — ползвам локалното разпознаване.")
-        if d is not None and not self.settings.voice_stream and self.heard:
+        if d is not None and not self.settings.voice_stream and self.heard and d not in self.ahead:
             self._dispatch(d, "typed", " ".join(self.heard))
+        self.ahead.discard(d)
         with self.work_lock:
             if d is not None:
                 self.ended.add(d)
@@ -1214,7 +1245,8 @@ class Airglide(QObject):
         self.wrapped = False
         self.cancel.clear()
         self.autohide.stop()
-        self.bar.set_busy(True)
+        if not self.bar.listening:   # while they talk, the red line shows; busy once the mic is off
+            self.bar.set_busy(True)
         threading.Thread(target=self._work, daemon=True).start()
 
     def stop(self):
@@ -1341,10 +1373,18 @@ class Airglide(QObject):
         if kind in ("voice", "typed") and first and len(texts) == 1:
             plan = commands.parse(texts[0], self._can_open)
             if plan is not None:
-                self.local_done.setdefault(d, []).append(texts[0])
-                if d in self.req_log:
-                    self.req_log[d]["did"].append("без модел: " + texts[0][:60])
-                return self._run_plan(plan, commands.is_bg(texts[0]))
+                try:
+                    reply = self._run_plan(plan, commands.is_bg(texts[0]))
+                except NeedModel as e:
+                    # "кликни на X" and X has no name in the app's accessibility tree: the model looks.
+                    hint = (f"(Not found by name in the accessibility tree: «{e}»; any earlier part of "
+                            "this request is done already.) ")
+                    texts = [hint + texts[0]]
+                else:
+                    self.local_done.setdefault(d, []).append(texts[0])
+                    if d in self.req_log:
+                        self.req_log[d]["did"].append("без модел: " + texts[0][:60])
+                    return reply
         text = " ".join(texts)
         if kind == "voice":
             if first:
@@ -1483,7 +1523,8 @@ class Airglide(QObject):
         last = max(getattr(listener, "last_voice", 0.0), self._last_phrase_at)
         return {"active": active, "phrases": self._phrase_count, "quiet": time.time() - last,
                 "recognising": bool(active and getattr(listener, "recognising", False)),
-                "unread": unread, "pause": float(self.settings.send_pause or 6.0)}
+                "unread": unread, "pause": float(self.settings.send_pause or 6.0),
+                "hold": not self.settings.voice_stream}
 
     def _focus_target(self) -> dict | None:
         """Make sure keys go to the person's app, not to this bar."""
@@ -1575,6 +1616,21 @@ class Airglide(QObject):
                     kwin.set_minimized(target["id"], True)
                 elif step.arg == "maximize":
                     kwin.toggle_maximized(target["id"])
+            elif step.do == "url":
+                self.bridge.status.emit("Отварям в Zen…")
+                w = desktop.open_url(step.arg)
+                if w and self._workable(w):
+                    self.target = w
+            elif step.do == "click_name":
+                from . import a11y
+                target = aim()
+                found = a11y.find(target, step.arg) if target and a11y.available() else []
+                if not found:
+                    raise NeedModel(step.arg)
+                e = found[0]
+                if not a11y.press(e):
+                    self.vin.click(e.x, e.y)
+                replies.append(f"Натиснах „{e.name}“." if bg else f"Pressed “{e.name}”.")
             elif step.do == "run":
                 subprocess.Popen(shlex.split(step.arg), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)

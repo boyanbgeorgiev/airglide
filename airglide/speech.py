@@ -22,6 +22,7 @@ import wave
 RATE = 16000
 CHUNK = 1600            # 0.1 s of 16-bit mono
 PHRASE_PAUSE = 0.7      # seconds of quiet that end a phrase
+QUICK_MAX = 4.0         # a first phrase shorter than this may be cut sooner (quick_first)
 MIN_PHRASE = 0.5        # seconds of audio worth sending on its own
 MAX_PHRASE = 12.0       # cut long phrases even without a pause
 NOTHING_HEARD = 8.0     # stop when nobody has spoken this long after the start
@@ -351,10 +352,13 @@ class Listener:
         return self.mid_phrase or self._put > self._done
 
     def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
-               max_seconds: float = 3600.0, on_rejected=None, give_up: float = 0.0) -> str:
+               max_seconds: float = 3600.0, on_rejected=None, give_up: float = 0.0,
+               quick_first: float = 0.0) -> str:
         """Record until stop() or silence_stop seconds of quiet after speech (0 = only stop()).
 
         give_up > 0: also stop if nobody has started talking after that many seconds.
+        quick_first > 0: a short first phrase (a command) is cut after this much quiet instead of
+        PHRASE_PAUSE, so it is recognised, and acted on, sooner.
 
         on_phrase(text) gets each new piece of text as soon as it is recognised.
         Returns the whole text ('' if discarded or nothing was said).
@@ -478,7 +482,10 @@ class Listener:
                 elif quiet_since is None:
                     quiet_since = now
                 length = len(phrase) / BYTES_PER_SEC
-                paused = quiet_since is not None and now - quiet_since >= PHRASE_PAUSE
+                need = PHRASE_PAUSE
+                if quick_first and self._put == 0 and length < QUICK_MAX:
+                    need = quick_first
+                paused = quiet_since is not None and now - quiet_since >= need
                 if heard_in_phrase and length >= MIN_PHRASE and (paused or length >= MAX_PHRASE):
                     self._put += 1
                     jobs.put(bytes(phrase))

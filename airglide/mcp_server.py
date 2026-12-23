@@ -23,28 +23,46 @@ def _obj(props: dict, required: list[str]) -> dict:
 
 
 INT = {"type": "integer"}
+LOOK = {"type": "boolean", "description": "Also return a screenshot taken just after, instead of a separate screenshot call."}
+STEP_TOOLS = ["click", "click_element", "key", "type_text", "scroll", "drag", "mouse_move", "open_url",
+              "open_app", "switch_to_app", "wait", "screenshot", "find_elements"]
 TOOLS = [
     ("screenshot", "Capture the whole desktop (all screens). All x/y coordinates in other tools are pixels in the latest screenshot.", _obj({}, [])),
     ("zoom", "Look closer: returns a sharper crop of a region of the latest screenshot (corners in screenshot pixels).",
      _obj({"x0": INT, "y0": INT, "x1": INT, "y1": INT}, ["x0", "y0", "x1", "y1"])),
+    ("find_elements", "List the buttons, links, tabs, menu items and fields a window shows, by name, from its accessibility tree (fast; no screenshot needed). query narrows it to names like that. Without window: the app the person works in.",
+     _obj({"query": {"type": "string"}, "window": {"type": "string", "description": "App name or part of a title, e.g. 'Zen'"}}, [])),
+    ("click_element", "Press a button, link, tab, menu item or checkbox by its visible name (or focus a field by its label), through the accessibility tree: faster and more exact than a screenshot and click. Fails if nothing has that name; then take a screenshot and click by position.",
+     _obj({"name": {"type": "string", "description": "Its visible text or label, e.g. 'Изпрати', 'Compose', 'Save'"},
+           "window": {"type": "string", "description": "App name or part of a title; default: the app the person works in"},
+           "role": {"type": "string", "description": "Optional: 'button', 'link', 'page tab', 'menu item', 'entry'…"},
+           "index": {"type": "integer", "minimum": 1, "description": "Which match, when several have that name"},
+           "screenshot_after": LOOK}, ["name"])),
+    ("steps", "Do several actions in a row in one call (for example open_url, wait, click_element, type_text, key). Stops at the first that fails and says which. Use it when you already know the next actions, to save round trips.",
+     _obj({"steps": {"type": "array", "minItems": 1, "maxItems": 12, "items": _obj({
+         "tool": {"type": "string", "enum": STEP_TOOLS},
+         "args": {"type": "object", "description": "The arguments that tool takes"}}, ["tool"])},
+         "screenshot_after": LOOK}, ["steps"])),
     ("click", "Click at a point (screenshot pixels).", _obj({
         "x": INT, "y": INT, "button": {"type": "string", "enum": ["left", "right", "middle"]},
         "clicks": {"type": "integer", "minimum": 1, "maximum": 3},
-        "modifiers": {"type": "string", "description": "Keys held during the click, e.g. 'ctrl' or 'ctrl+shift'."}},
+        "modifiers": {"type": "string", "description": "Keys held during the click, e.g. 'ctrl' or 'ctrl+shift'."},
+        "screenshot_after": LOOK},
         ["x", "y"])),
     ("drag", "Press the left button at one point, move to another, release.",
      _obj({"from_x": INT, "from_y": INT, "to_x": INT, "to_y": INT}, ["from_x", "from_y", "to_x", "to_y"])),
     ("mouse_move", "Move the pointer without clicking.", _obj({"x": INT, "y": INT}, ["x", "y"])),
     ("scroll", "Scroll the mouse wheel, optionally over a point.", _obj({
         "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
-        "amount": {"type": "integer", "minimum": 1, "maximum": 30}, "x": INT, "y": INT}, ["direction"])),
+        "amount": {"type": "integer", "minimum": 1, "maximum": 30}, "x": INT, "y": INT,
+        "screenshot_after": LOOK}, ["direction"])),
     ("type_text", "Type text into the focused field of the window in front (pasted through the clipboard, so any language works). Pass window (app name, e.g. 'Zen' for anything in the browser) to make sure it goes there: it is brought to the front and checked first. The result says which window got it.",
-     _obj({"text": {"type": "string"}, "window": {"type": "string"}}, ["text"])),
+     _obj({"text": {"type": "string"}, "window": {"type": "string"}, "screenshot_after": LOOK}, ["text"])),
     ("key", "Press a key or shortcut, xdotool style: 'Return', 'Escape', 'ctrl+t', 'alt+Left', 'super'. Pass window (app name) to make sure it goes to that app.",
      _obj({"combo": {"type": "string"}, "repeat": {"type": "integer", "minimum": 1, "maximum": 50},
-           "window": {"type": "string"}}, ["combo"])),
+           "window": {"type": "string"}, "screenshot_after": LOOK}, ["combo"])),
     ("open_url", "Open a web address in a new tab of the person's browser (Zen) and bring Zen to the front. Use this for every website or link instead of typing addresses. A bare domain gets https://; plain words become a Google search.",
-     _obj({"url": {"type": "string"}}, ["url"])),
+     _obj({"url": {"type": "string"}, "screenshot_after": LOOK}, ["url"])),
     ("open_app", "Start an installed application by name (e.g. 'Zen', 'kcalc', 'Dolphin', 'Viber', 'калкулатор'); brings it to the front if already open.",
      _obj({"name": {"type": "string"}}, ["name"])),
     ("switch_to_app", "Bring an open window to the front by app name or part of its title.",

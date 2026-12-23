@@ -72,7 +72,42 @@ def desktop_size() -> tuple[int, int]:
     return int(w), int(h)
 
 
-def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max_edge: int = MAX_EDGE) -> Shot:
+_kwin_shots = True   # False once KWin has said no: then spectacle every time
+
+
+def kwin_capture() -> Image.Image | None:
+    """The whole desktop straight from KWin (~0.05 s instead of ~1.5 s for spectacle).
+
+    KWin only allows this for programs whose .desktop file lists the interface; install.sh adds
+    one for Airglide's own copy of the Python interpreter (airglide-python).
+    """
+    global _kwin_shots
+    if not _kwin_shots:
+        return None
+    try:
+        import dbus
+        bus = dbus.SessionBus()
+        obj = bus.get_object("org.kde.KWin", "/org/kde/KWin/ScreenShot2")
+        r, w = os.pipe()
+        try:
+            meta = obj.CaptureWorkspace({"native-resolution": dbus.Boolean(True)}, dbus.types.UnixFd(w),
+                                        dbus_interface="org.kde.KWin.ScreenShot2", timeout=10)
+        finally:
+            os.close(w)
+        with os.fdopen(r, "rb") as f:
+            data = f.read()
+        width, height, stride = int(meta["width"]), int(meta["height"]), int(meta["stride"])
+        fmt = int(meta.get("format", 6))
+        if fmt not in (4, 5, 6) or len(data) < stride * height:   # QImage RGB32 / ARGB32(_Premultiplied)
+            return None
+        return Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", stride, 1)
+    except Exception as e:
+        if "NoAuthorized" in str(e) or "AccessDenied" in str(e) or "UnknownMethod" in str(e):
+            _kwin_shots = False
+        return None
+
+
+def _spectacle() -> Image.Image:
     fd, path = tempfile.mkstemp(prefix="airglide-shot-", suffix=".png")
     os.close(fd)
     try:
@@ -85,6 +120,11 @@ def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max
             os.unlink(path)
         except OSError:
             pass
+    return img
+
+
+def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max_edge: int = MAX_EDGE) -> Shot:
+    img = kwin_capture() or _spectacle()
     img = img.convert("RGB")
     # spectacle captures in physical pixels; the input device works in logical ones.
     w, h = resized_size(img.width, img.height, max_edge, max_tokens)
@@ -98,14 +138,7 @@ def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max
 def zoom(region, shot: Shot) -> bytes:
     """Returns JPEG bytes."""
     """Crop a region (in Claude's screenshot coordinates) from a fresh full-resolution capture."""
-    fd, path = tempfile.mkstemp(prefix="airglide-zoom-", suffix=".png")
-    os.close(fd)
-    try:
-        subprocess.run(["spectacle", "-b", "-n", "-f", "-o", path], check=True, timeout=15,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        img = Image.open(path).convert("RGB")
-    finally:
-        os.unlink(path)
+    img = (kwin_capture() or _spectacle()).convert("RGB")
     x0, y0, x1, y1 = region
     sx, sy = img.width / shot.width, img.height / shot.height
     box = (int(min(x0, x1) * sx), int(min(y0, y1) * sy), int(max(x0, x1) * sx), int(max(y0, y1) * sy))

@@ -137,7 +137,9 @@ WINDOW_FIELDS = """
 function info(w){ return {id: String(w.internalId), title: w.caption, app: w.resourceClass,
   desktopFile: w.desktopFileName, pid: w.pid, active: w === workspace.activeWindow,
   minimized: w.minimized, x: w.frameGeometry.x, y: w.frameGeometry.y,
-  w: w.frameGeometry.width, h: w.frameGeometry.height}; }
+  w: w.frameGeometry.width, h: w.frameGeometry.height,
+  cx: w.clientGeometry ? w.clientGeometry.x : w.frameGeometry.x,
+  cy: w.clientGeometry ? w.clientGeometry.y : w.frameGeometry.y}; }
 function normal(w){ return w.normalWindow && !w.skipTaskbar; }
 """
 

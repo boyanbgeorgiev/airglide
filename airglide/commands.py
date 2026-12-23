@@ -10,11 +10,12 @@ import datetime as dt
 import operator
 import re
 from dataclasses import dataclass, field
+from urllib.parse import quote_plus
 
 
 @dataclass
 class Step:
-    do: str                 # open, switch, key, scroll, type, window, run, wait_app
+    do: str                 # open, switch, key, scroll, type, window, run, wait_app, url, click_name
     arg: str = ""
     risky: bool = False
     extra: dict = field(default_factory=dict)
@@ -89,7 +90,48 @@ SCROLLS = {
     "скролни": "down", "надолу": "down", "down": "down", "scroll down a bit": "down",
     "scroll up": "up", "превърти нагоре": "up", "скролни нагоре": "up", "нагоре": "up", "up": "up",
     "scroll left": "left", "scroll right": "right",
+    "още надолу": "down", "по-надолу": "down", "малко надолу": "down", "скролни малко надолу": "down",
+    "скролни още": "down", "скролни още надолу": "down", "скрол надолу": "down", "превърти": "down",
+    "слез надолу": "down", "още малко надолу": "down", "scroll more": "down", "more": "down",
+    "още нагоре": "up", "по-нагоре": "up", "малко нагоре": "up", "скролни малко нагоре": "up",
+    "скролни още нагоре": "up", "скрол нагоре": "up", "качи се нагоре": "up", "още малко нагоре": "up",
 }
+
+# Sites they open by name: "отвори gmail" opens it in Zen without asking the model.
+SITES = {
+    "gmail": "mail.google.com", "джимейл": "mail.google.com", "пощата": "mail.google.com",
+    "имейла": "mail.google.com", "имейлите": "mail.google.com", "mail": "mail.google.com",
+    "youtube": "youtube.com", "ютуб": "youtube.com", "github": "github.com", "гитхъб": "github.com",
+    "google play console": "play.google.com/console", "play console": "play.google.com/console",
+    "плей конзолата": "play.google.com/console", "google play": "play.google.com/console",
+    "гугъл плей": "play.google.com/console",
+    "app store connect": "appstoreconnect.apple.com", "апстор конект": "appstoreconnect.apple.com",
+    "chatgpt": "chatgpt.com", "чатджипити": "chatgpt.com", "чат джипити": "chatgpt.com",
+    "calendar": "calendar.google.com", "календара": "calendar.google.com", "google calendar": "calendar.google.com",
+    "google drive": "drive.google.com", "drive": "drive.google.com", "драйва": "drive.google.com",
+    "stampr": "stampr.eu", "стампър": "stampr.eu", "стампр": "stampr.eu",
+    "facebook": "facebook.com", "фейсбук": "facebook.com", "instagram": "instagram.com",
+    "инстаграм": "instagram.com", "linkedin": "linkedin.com", "линкедин": "linkedin.com",
+    "google maps": "maps.google.com", "maps": "maps.google.com", "картата": "maps.google.com",
+    "translate": "translate.google.com", "преводача": "translate.google.com",
+    "google translate": "translate.google.com", "claude": "claude.ai", "клод": "claude.ai",
+    "cloudflare": "dash.cloudflare.com", "клаудфлеър": "dash.cloudflare.com",
+}
+
+ORDINALS = {"първия": 1, "първият": 1, "първи": 1, "втория": 2, "вторият": 2, "втори": 2, "третия": 3,
+            "третият": 3, "трети": 3, "четвъртия": 4, "четвърти": 4, "петия": 5, "пети": 5, "шестия": 6,
+            "шести": 6, "седмия": 7, "седми": 7, "осмия": 8, "осми": 8, "first": 1, "second": 2,
+            "third": 3, "fourth": 4, "fifth": 5, "sixth": 6, "seventh": 7, "eighth": 8,
+            "последния": 9, "последният": 9, "last": 9}
+TAB_RE = re.compile(r"^(?:отиди на |отиди в |go to |switch to |open |отвори |покажи )?(?:the )?"
+                    r"(?:(?P<ord>\w+) (?:таб|раздел|tab)|(?:таб|раздел|tab) (?:номер |number )?(?P<num>[1-9]))$")
+SEARCH_RE = re.compile(r"^(?:потърси|търси|гугълни|намери в гугъл|намери в google|search for|search|google)"
+                       r"\s+(?:в гугъл |в google |in google |for |за )?(.+)$")
+YOUTUBE_RE = re.compile(r"^(?:потърси|търси|пусни|search for|search|play)\s+(?:в |in |на )(?:youtube|ютуб)\s+(.+)$"
+                        r"|^(?:потърси|търси|search)\s+(.+?)\s+(?:в|in|на) (?:youtube|ютуб)$")
+ENTER_RE = re.compile(r"^(?:влез в|влез на|go to)\s+(.+)$")
+CLICK_RE = re.compile(r"^(?:кликни|цъкни|клик|натисни|избери|click|click on|tap|press|select)\s+"
+                      r"(?:на |върху |бутона |линка |таба |button |link |on |the )*[\"„“']?(.+?)[\"“”']?$")
 
 WINDOW_ACTIONS = {
     "close window": ("close", True), "close this window": ("close", True), "close the window": ("close", True),
@@ -258,13 +300,36 @@ def _single(t: str, bg: bool) -> Plan | None:
             elif part in NUM_WORDS:
                 combos.append(str(NUM_WORDS[part]))
             else:
-                return None
+                combos = []   # not keys: maybe a button by name ("натисни Изпрати")
+                break
         if combos:
             return Plan([Step("key", c, risky=c in RISKY_KEYS) for c in combos], "", needs_target=True)
+
+    m = TAB_RE.match(t)
+    if m:
+        n = int(m.group("num")) if m.group("num") else ORDINALS.get(m.group("ord") or "")
+        if n:
+            return Plan([Step("key", f"alt+{n}")], "", needs_target=True)   # Zen/Firefox on Linux: Alt+N
+    m = YOUTUBE_RE.match(t)
+    if m:
+        q = (m.group(1) or m.group(2)).strip()
+        return Plan([Step("url", "https://www.youtube.com/results?search_query=" + quote_plus(q))], "")
+    m = SEARCH_RE.match(t)
+    if m and not m.group(1).startswith(("в страницата", "on the page", "in the page")) \
+            and not re.search(r"\s(?:в|във|на|in|on)\s+\S+$", m.group(1)):   # "потърси Иван във Viber": not the web
+        return Plan([Step("url", "https://www.google.com/search?q=" + quote_plus(m.group(1).strip()))], "")
+    m = CLICK_RE.match(t)
+    if m and m.group(1).strip() and len(m.group(1)) <= 60:
+        return Plan([Step("click_name", m.group(1).strip())], "", needs_target=True)
     m = TYPE_RE.match(t)
     if m:
         return Plan([Step("type", m.group(1))], "", needs_target=True)
 
+    m = OPEN_RE.match(t) or SWITCH_RE.match(t) or ENTER_RE.match(t)
+    site = re.sub(r"^(?:сайта на |сайта |страницата на |the site |website )", "", m.group(1)) if m else ""
+    site = re.sub(r"\s+(?:в|in) (?:zen|браузъра|the browser)$", "", site)
+    if site in SITES:
+        return Plan([Step("url", SITES[site])], "")
     m = SWITCH_RE.match(t)
     if m and m.group(1) not in ("top", "bottom"):
         return Plan([Step("switch", m.group(1))], "")

@@ -42,10 +42,34 @@ mkdir -p "$DATA/app"
 cp -r "$SRC/airglide" "$DATA/app/"
 find "$DATA/app" -name '__pycache__' -prune -exec rm -rf {} +
 
+# Airglide's own copy of the interpreter: KWin lets programs take screenshots directly (~0.05 s
+# instead of ~1.5 s through spectacle) only when a .desktop file names their executable, and
+# naming the system python would allow it to every Python program.
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+mkdir -p "$APPS"
+PY="$VENV/bin/airglide-python"
+cp -f "$(readlink -f "$VENV/bin/python")" "$PY.new" && mv -f "$PY.new" "$PY"
+"$PY" -c 'import sys' 2>/dev/null || PY="$VENV/bin/python"
+cat > "$APPS/org.airglide.capture.desktop" <<DESK
+[Desktop Entry]
+Type=Application
+Name=Airglide screen capture
+Comment=Lets Airglide take screenshots through KWin
+Exec=$VENV/bin/airglide-python
+NoDisplay=true
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2
+DESK
+command -v kbuildsycoca6 >/dev/null && kbuildsycoca6 >/dev/null 2>&1 || true
+
+# Apps describe their buttons by name (for "click on Send") while accessibility is on; this
+# setting keeps it on after a restart (browsers and Electron apps read it when they start).
+gsettings set org.gnome.desktop.interface toolkit-accessibility true 2>/dev/null || true
+busctl --user set-property org.a11y.Bus /org/a11y/bus org.a11y.Status IsEnabled b true 2>/dev/null || true
+
 mkdir -p "$BIN"
 cat > "$BIN/airglide" <<SH
 #!/bin/sh
-PYTHONPATH="$DATA/app" exec "$VENV/bin/python" -m airglide "\$@"
+PYTHONPATH="$DATA/app" exec "$PY" -m airglide "\$@"
 SH
 chmod +x "$BIN/airglide"
 
@@ -53,8 +77,6 @@ ICONS="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
 mkdir -p "$ICONS"
 cp "$SRC/data/airglide.svg" "$ICONS/airglide.svg"
 
-APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-mkdir -p "$APPS"
 cat > "$APPS/airglide.desktop" <<DESK
 [Desktop Entry]
 Type=Application

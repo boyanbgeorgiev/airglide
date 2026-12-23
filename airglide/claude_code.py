@@ -33,7 +33,9 @@ def _for_code(text: str) -> str:
     return text.replace(
         "with the computer tools, plus tools to open apps",
         "with the airglide tools (screenshot, click, type_text, key, scroll, drag), plus tools to open apps",
-    ) + "\n\nCoordinates are pixels in the latest screenshot. Take a screenshot before clicking."
+    ) + ("\n\nCoordinates are pixels in the latest screenshot; take one before clicking by position. "
+         "When you already know the next few actions, do them in one call with steps. To see the result "
+         "of an action, pass screenshot_after to it instead of calling screenshot separately.")
 
 MAX_SHOTS = 15   # screenshots in one conversation before the next request starts fresh
 
@@ -44,6 +46,7 @@ STATUS_FOR_TOOL = {
     "laptop_context": "Гледам какво става на лаптопа…", "t3_start_task": "Пращам към T3 Code…",
     "t3_send": "Пращам към T3 Code…", "open_url": "Отварям в Zen…",
     "wait_until_done_speaking": "Чакам да довършиш…", "t3_wait": "Чакам T3 Code…",
+    "find_elements": "Чета бутоните…", "click_element": "Натискам…", "steps": "Действам…",
 }
 
 

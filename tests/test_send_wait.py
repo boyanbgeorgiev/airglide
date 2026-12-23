@@ -8,9 +8,9 @@ ZEN = {"id": "zen", "app": "zen", "desktopFile": "zen", "title": "Gmail — Zen 
        "x": 0, "y": 0, "w": 1920, "h": 1080}
 
 
-def state(active=True, phrases=1, quiet=0.0, recognising=False, unread=False):
+def state(active=True, phrases=1, quiet=0.0, recognising=False, unread=False, hold=False):
     return {"active": active, "phrases": phrases, "quiet": quiet, "recognising": recognising,
-            "unread": unread, "pause": 6.0}
+            "unread": unread, "pause": 6.0, "hold": hold}
 
 
 class Seq:
@@ -68,12 +68,35 @@ class SendWaitTest(unittest.TestCase):
                              [("text", "Sent.")])
 
     def test_actions_never_wait_for_the_dictation(self):
+        # "act while I talk": one look at the state per action, no waiting
         seq = Seq(state(quiet=0))
         ex = executor(seq)
         ex.do("type_text", {"text": "времето в София"})
         ex.do("key", {"combo": "Return"})
-        self.assertEqual(seq.polls, 0)
+        self.assertEqual(seq.polls, 2)
         ex.env.vin.press.assert_called_with("Return", 1)
+
+    def test_act_when_i_stop_holds_actions_until_the_mic_is_off(self):
+        seq = Seq(state(hold=True), state(hold=True), state(active=False, hold=True))
+        ex = executor(seq)
+        ex.do("key", {"combo": "Return"})
+        self.assertGreaterEqual(seq.polls, 3)
+        ex.env.vin.press.assert_called_with("Return", 1)
+
+    def test_held_action_is_dropped_when_they_said_more(self):
+        seq = Seq(state(hold=True), state(active=False, unread=True, hold=True))
+        ex = executor(seq)
+        with self.assertRaises(ToolError) as e:
+            ex.do("key", {"combo": "Return"})
+        self.assertIn("said more", str(e.exception))
+        ex.env.vin.press.assert_not_called()
+
+    def test_screenshots_are_not_held(self):
+        seq = Seq(state(hold=True))
+        ex = executor(seq)
+        with mock.patch.object(desktop, "screenshot", return_value=mock.Mock(jpeg=b"x", width=1, height=1)):
+            ex.do("screenshot", {})
+        self.assertEqual(seq.polls, 0)
 
     def test_wait_tool_reports(self):
         out = executor(Seq(state(quiet=0), state(active=False)))

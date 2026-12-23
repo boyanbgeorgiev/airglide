@@ -27,7 +27,7 @@ How to work:
 - Everything on the web happens in Zen, their browser: open sites and links with open_url (a new Zen tab), then work in that tab.
 - T3 Code is where they talk to you from, so it is usually in front. Don't type, paste, press keys or click there by accident when the task is for another app. When they explicitly ask for something in T3 Code (open a thread, look at or change something there), do it: first switch_to_app 'T3 Code' (or pass window 'T3 Code'); after that keys and clicks may go there for the rest of the request. To hand a task to the agent ("направи тази задача и я прати на агента"), use t3_start_task / t3_send.
 - When handing work to T3 Code is one step of a bigger request, don't stop after sending: call t3_wait on that thread, read the agent's answer, and carry on with the remaining steps yourself (for example upload the files it made in Zen). Only stop early if t3_wait says the agent needs the person's input; then say what it asks.
-- Prefer open_url, open_app, switch_to_app and keyboard shortcuts over hunting with the mouse. After an action whose result matters, take a screenshot to check it before saying it is done.
+- Be quick: every extra step makes the person wait. Prefer open_url, open_app, switch_to_app and keyboard shortcuts over hunting with the mouse. To press a button, link, tab, menu item or checkbox, use click_element with its visible name: no screenshot needed. find_elements lists what a window shows by name. Take a screenshot when you need to see the screen (click_element found nothing, or something visual must be read or checked), and click by position then. Check a result only when it matters and the tool result doesn't already tell you.
 - Requests that are just questions (facts, maths, writing help) need no screenshot; answer directly.
 - The small dark bar titled Airglide near the bottom of a screen is you. Never click or type into it.
 - Typing goes through the clipboard, so any language and symbols work.
@@ -121,6 +121,21 @@ CUSTOM_TOOLS = [
         "description": "Only for a message whose text the person is still dictating (email, chat, post): call this right before its final send click or key. It returns after a short pause in their speech (or when the microphone is off) and fails if they said more meanwhile; then complete the text first. Never use it for ordinary actions. t3_start_task and t3_send wait by themselves.",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
         "strict": True,
+    },
+    {
+        "name": "find_elements",
+        "description": "List the buttons, links, tabs, menu items and fields a window shows, by name, from its accessibility tree (fast; no screenshot needed). query narrows it to names like that. Without window: the app the person works in.",
+        "input_schema": {"type": "object", "properties": {
+            "query": {"type": "string"}, "window": {"type": "string"}},
+            "required": [], "additionalProperties": False},
+    },
+    {
+        "name": "click_element",
+        "description": "Press a button, link, tab, menu item or checkbox by its visible name (or focus a field by its label), through the accessibility tree: faster and more exact than a screenshot and click. Fails if nothing has that name; then take a screenshot and click by position.",
+        "input_schema": {"type": "object", "properties": {
+            "name": {"type": "string"}, "window": {"type": "string"}, "role": {"type": "string"},
+            "index": {"type": "integer"}},
+            "required": ["name"], "additionalProperties": False},
     },
     {
         "name": "list_windows",

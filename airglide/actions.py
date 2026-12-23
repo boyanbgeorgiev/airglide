@@ -47,6 +47,10 @@ CLICKS = {"left_click": (BTN_LEFT, 1), "right_click": (BTN_RIGHT, 1), "middle_cl
 
 
 MAX_WAIT = 600.0
+# What changes something on the screen: held while they are still talking (see hold_while_speaking).
+ACTING = {"click", "click_element", "drag", "mouse_move", "scroll", "type", "type_text", "key", "hold_key",
+          "open_url", "open_app", "switch_to_app", "steps", "left_click_drag", "left_mouse_down",
+          "left_mouse_up", *CLICKS}
 
 
 class Executor:
@@ -87,7 +91,41 @@ class Executor:
 
     # ------------------------------------------------------------ actions
     def do(self, name: str, args: dict) -> list:
-        return self._do(name, args)
+        args = dict(args or {})
+        look = bool(args.pop("screenshot_after", False))
+        if name in ACTING:
+            self.hold_while_speaking()
+        parts = self._do(name, args)
+        if look:
+            time.sleep(0.35)   # let the app redraw
+            s = self.take_shot()
+            parts = parts + [("image", s.jpeg), ("text", f"Screenshot after it, {s.width}×{s.height} px.")]
+        return parts
+
+    def hold_while_speaking(self) -> None:
+        """They chose "act when I stop talking": the model may think ahead while they talk, but
+        nothing happens on the screen until the microphone is off. If they said more meanwhile,
+        the model hears it first and this action is not done."""
+        get = self.env.dictation
+        st = _safe_call(get)
+        if not st or not st.get("hold"):
+            return
+        waited, began = False, time.time()
+        while st and st.get("active") and st.get("hold"):
+            if not waited:
+                self.env.status("Готов съм — действам, щом спреш да говориш…")
+                waited = True
+            self.check()
+            if time.time() - began > MAX_WAIT:
+                break
+            time.sleep(0.08)
+            st = _safe_call(get)
+        if waited:
+            time.sleep(0.3)   # a phrase recognised just now reaches the request
+            st = _safe_call(get)
+        if st and st.get("unread"):
+            raise ToolError("Not done: the person said more before this ran. Their newer words arrive as "
+                            "[more] / [done speaking]: read them and act on the whole request.")
 
     def wait_for_dictation(self, what: str) -> str:
         """Hold a send until the person has finished dictating it.
@@ -194,6 +232,12 @@ class Executor:
             ok = self.env.confirm(args["question"])
             self.confirmed = ok
             return [("text", "approved" if ok else "declined")]
+        if name == "find_elements":
+            return [("text", self._find_elements(args))]
+        if name == "click_element":
+            return self._click_element(args)
+        if name == "steps":
+            return self._steps(args)
         if name == "laptop_context":
             from . import context
             wins = [w for w in kwin.windows() if not desktop.is_own(w)]
@@ -298,6 +342,95 @@ class Executor:
             what = "Typed" if name in ("type", "type_text") else "Pressed"
             return [("text", f"{what} into {into.get('app')} — \"{into.get('title', '')[:80]}\".")]
         return [("text", "OK")]
+
+    # ------------------------------------------------------------ by name (accessibility tree)
+    def _window_for(self, window: str | None, acting: bool) -> dict:
+        if window:
+            w = desktop.find_window(window, allow_protected=True)
+            if not w:
+                raise ToolError(f"No open window matches '{window}'.")
+        else:
+            act = kwin.active_window()
+            w = act if act and not desktop.is_own(act) and not desktop.is_protected(act) else None
+            if w is None and self._t3_ok() and desktop.is_protected(act):
+                w = act
+            w = w or self.env.focus_target()
+            if not w:
+                raise ToolError("No window to look in; pass window.")
+        if acting and desktop.is_protected(w) and not self._t3_ok():
+            if window and desktop.names_protected(window):
+                self.t3_for = self._request()   # they named T3 Code
+            else:
+                raise ToolError("Not clicked: that is T3 Code. " + desktop.PROTECTED_MSG)
+        return w
+
+    def _find_elements(self, args: dict) -> str:
+        from . import a11y
+        if not a11y.available():
+            raise ToolError("The accessibility tree is not available here; take a screenshot instead.")
+        w = self._window_for(args.get("window"), acting=False)
+        self.env.status("Чета бутоните…")
+        query = (args.get("query") or "").strip()
+        elems = a11y.find(w, query) if query else a11y.elements(w)
+        to_image = None
+        if self.shot is not None:
+            to_image = self.shot.to_image
+        head = f"In {w.get('app')} \"{w.get('title', '')[:60]}\""
+        if not elems:
+            return (f"{head}: nothing" + (f" named like '{query}'" if query else "") + " in its accessibility "
+                    "tree (some apps only expose it after a restart). Take a screenshot instead.")
+        where = "screenshot pixels" if to_image else "desktop pixels (no screenshot taken yet)"
+        return f"{head}, positions in {where}:\n" + a11y.describe(elems, to_image, limit=60 if query else 150)
+
+    def _click_element(self, args: dict) -> list:
+        from . import a11y
+        if not a11y.available():
+            raise ToolError("The accessibility tree is not available here; use a screenshot and click.")
+        w = self._window_for(args.get("window"), acting=True)
+        name = args["name"]
+        self.env.status(f"Търся „{name[:40]}“…")
+        found = a11y.find(w, name, args.get("role"))
+        if not found:
+            raise ToolError(f"Nothing named like '{name}' in {w.get('app')} \"{w.get('title', '')[:60]}\" "
+                            "(its accessibility tree may be empty until the app restarts). "
+                            "Take a screenshot and click by position instead.")
+        i = int(args.get("index") or 1) - 1
+        if i >= len(found):
+            raise ToolError(f"Only {len(found)} match(es) for '{name}'.")
+        e = found[i]
+        if kwin.active_window() is None or kwin.active_window().get("id") != w["id"]:
+            kwin.activate(w["id"])
+            time.sleep(0.1)
+        self.env.status(f"Натискам „{e.name[:40]}“…")
+        how = "pressed"
+        if e.role in a11y.FIELDS:
+            if not a11y.focus(e):
+                self.env.vin.click(e.x, e.y)
+            how = "focused (type_text next)"
+        elif not a11y.press(e):
+            self.env.vin.click(e.x, e.y)
+            how = "clicked"
+        time.sleep(0.15)
+        others = [o.label() for o in found[1:4] if o is not e]
+        more = f" Other matches: {', '.join(others)} (pass index to pick one)." if others and i == 0 else ""
+        return [("text", f"{e.label()} {how} in {w.get('app')}.{more}")]
+
+    def _steps(self, args: dict) -> list:
+        """Several actions in a row in one call; stops at the first that fails."""
+        done, parts = [], []
+        for n, step in enumerate(args.get("steps") or [], 1):
+            self.check()
+            tool = step.get("tool", "")
+            if tool in ("steps", "t3_wait", "t3_start_task", "t3_send", "confirm_with_user"):
+                raise ToolError(f"Step {n}: {tool} can't be used inside steps; call it on its own.")
+            try:
+                out = self._do(tool, dict(step.get("args") or {}))
+            except ToolError as e:
+                raise ToolError("; ".join(done + [f"step {n} ({tool}) failed: {e}"]) + ". Later steps not done.")
+            texts = [v for k, v in out if k == "text"]
+            parts += [p for p in out if p[0] == "image"]
+            done.append(f"{n}. {tool}: {(texts[0] if texts else 'OK')[:160]}")
+        return [("text", "\n".join(done) or "No steps.")] + parts
 
     def _not_on_protected(self, name: str, args: dict) -> None:
         """Clicks and drags must not land in T3 Code."""
