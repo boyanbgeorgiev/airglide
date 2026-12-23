@@ -1,3 +1,4 @@
+import sys
 import unittest
 
 from airglide import commands as c
@@ -43,6 +44,7 @@ class Parse(unittest.TestCase):
 
 
 class Combos(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "darwin", "Linux key codes")
     def test_parse(self):
         self.assertEqual(parse_combo("ctrl+shift+t"), [29, 42, 20])
         self.assertEqual(parse_combo("Return"), [28])

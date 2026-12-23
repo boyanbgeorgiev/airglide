@@ -1,3 +1,4 @@
+import sys
 import unittest
 from unittest import mock
 
@@ -99,6 +100,7 @@ class FocusTest(unittest.TestCase):
             self.assertIsNone(desktop.find_window("T3 Code"))
             self.assertEqual(desktop.find_window("T3 Code", allow_protected=True)["id"], "t3")
 
+    @unittest.skipIf(sys.platform == "darwin", "Zen on Linux")
     def test_open_url_starts_zen_and_activates_it(self):
         fake = FakeKWin(active=T3)
         with mock.patch.object(desktop, "default_browser_name", return_value="zen-browser"), \

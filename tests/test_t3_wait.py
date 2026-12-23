@@ -1,3 +1,4 @@
+import sys
 import unittest
 from unittest import mock
 
@@ -72,6 +73,7 @@ class T3OpenTest(unittest.TestCase):
                          "t3code://threads/4d25b401-af1f/c7644f8e-2a4b")
         self.assertIsNone(context.app_link("https://example.com/threads/a/b"))
 
+    @unittest.skipIf(sys.platform == "darwin", "xdg-open on Linux")
     def test_open_runs_the_app_link(self):
         th = {"thread": {"title": "Build icons",
                          "link": f"https://app.t3.codes/threads/env1/{TID}"}}
