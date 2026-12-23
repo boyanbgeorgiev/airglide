@@ -13,12 +13,12 @@ jobs:
       - name: Python packages
         run: |
           python3 -m venv --system-site-packages venv
-          venv/bin/pip install -q PySide6-Essentials pillow numpy anthropic keyring
+          venv/bin/pip install -q PySide6-Essentials pillow numpy anthropic httpx keyring
       - name: Unit tests
         run: QT_QPA_PLATFORM=offscreen venv/bin/python -m unittest discover -s tests -t . -v
 
   macos:
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install the app

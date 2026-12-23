@@ -77,7 +77,7 @@ say "Пакети (PySide6, pyobjc, Whisper… първия път ~300 MB)"
 "$EXE" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
 "$EXE" -m pip install -q --upgrade PySide6-Essentials pyobjc-core pyobjc-framework-Cocoa \
   pyobjc-framework-Quartz pyobjc-framework-ApplicationServices pyobjc-framework-AVFoundation \
-  sounddevice numpy pillow anthropic faster-whisper keyring sherpa-onnx
+  sounddevice numpy pillow anthropic httpx faster-whisper keyring sherpa-onnx
 
 say "Копирам Airglide"
 rm -rf "$APP/Contents/Resources/app"

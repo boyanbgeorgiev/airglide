@@ -1,10 +1,37 @@
-# Airglide за Linux
+# Airglide за Linux и Mac
 
-Асистент за работния плот на KDE Plasma (Wayland), направен по идеята на
-[airglide](https://github.com/castor639/airglide). Пишеш или говориш: отговаря в малка лента,
-сочи неща на екрана и работи в приложенията ти.
+Асистент за работния плот, направен по идеята на [airglide](https://github.com/castor639/airglide):
+пишеш или говориш (български, английски или смесено), а той отговаря в малка лента, сочи неща
+на екрана и работи в приложенията ти. Ползва Claude абонамента ти през Claude Code, гласа
+го разпознава Groq Whisper (безплатен ключ), с Cloudflare и локален Whisper за резерва.
 
-## Инсталиране
+Работи на **KDE Plasma (Wayland)** и на **macOS 12+** (Apple Silicon и Intel).
+
+## Инсталиране на Mac
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/boyanbgeorgiev/airglide/main/install-mac.sh | bash
+```
+
+(Ако хранилището е частно: `gh repo clone boyanbgeorgiev/airglide && airglide/install-mac.sh`.)
+
+Скриптът прави `~/Applications/Airglide.app` със собствен Python вътре (през `uv`, без Homebrew
+и Xcode), инсталира пакетите, слага го да тръгва при влизане и го пуска. После:
+
+1. **Claude Code** (ако го няма): `curl -fsSL https://claude.ai/install.sh | bash`, после `claude`
+   и влизаш с акаунта си (Pro / Max).
+2. **Разрешения:** macOS пита при първото пускане. В *System Settings → Privacy & Security*
+   разреши на Airglide: **Accessibility** (клик, клавиши, ⌥Space), **Screen & System Audio
+   Recording** (снимки на екрана) и **Microphone**. След разрешенията пусни Airglide пак.
+3. Иконата в лентата с менюта → **Настройки…** → **Groq ключ** (безплатен, console.groq.com).
+4. Иконата → **Настрой гласа ми…** → прочети поне 4 изречения (гласов отпечатък и поправки).
+5. Иконата → **Провери настройката** показва какво още липсва.
+
+На Mac: **⌥Space** говори, **⌥⌘G** показва лентата за писане. Клавишите на командите са
+маковските (⌘T, ⌘W, ⌘[…). Бутоните по име идват от macOS Accessibility; Chrome и Electron
+приложенията (T3 Code, VS Code, Slack) се будят сами, без рестарт.
+
+## Инсталиране на Linux (KDE Plasma)
 
 ```sh
 ./install.sh
@@ -18,8 +45,8 @@
 
 | | |
 |---|---|
-| **Meta+Alt+G** | показва и скрива лентата: пишеш и натискаш Enter |
-| **Meta+Space** (или Meta+Alt+V, или ●) | пуска микрофона; натисни пак, за да го спреш. Между фразите не се изключва; Airglide започва още на първата фраза |
+| **Meta+Alt+G** (Mac: ⌥⌘G) | показва и скрива лентата: пишеш и натискаш Enter |
+| **Meta+Space** (Mac: ⌥Space; или ●) | пуска микрофона; натисни пак, за да го спреш. Между фразите не се изключва; Airglide започва още на първата фраза |
 | **■** или „стоп“ | спира текущата задача и опашката |
 | „да“ / „не“ | отговаря на въпрос „Да / Не“, докато диктуваш |
 | иконата в трея | настройки, проверка, нов разговор (без история), лентата обратно горе в центъра |
@@ -237,7 +264,13 @@ Claude вижда екрана (снимка при нужда), кликва, �
 | Claude през API ключ | `airglide/agent.py` | Messages API, computer toolset + собствени инструменти |
 | Claude през абонамента | `airglide/claude_code.py`, `airglide/mcp_server.py` | `claude -p` + MCP сървър, който говори с лентата през D-Bus |
 | говор | `airglide/speech.py` | `pw-record`, фрази по паузи → Groq Whisper (или faster-whisper локално), `espeak-ng` за гласа |
+| Mac: прозорци, клавиши, IPC | `airglide/mac/wm.py` | Quartz списък на прозорците, Accessibility, event tap за ⌥Space, Unix socket вместо D-Bus |
+| Mac: клавиатура и мишка | `airglide/mac/inputdev.py` | Quartz CGEvent |
+| Mac: бутони по име | `airglide/mac/ax.py` | AXUIElement (будят се и Chromium/Electron приложенията) |
+| Mac: микрофон, разрешения | `airglide/mac/rec.py`, `airglide/macperm.py` | sounddevice; Accessibility / Screen Recording / Microphone |
+| Linux ↔ Mac в думи | `airglide/plat.py` | ⌘ вместо Ctrl, браузърът по подразбиране, примерите в описанията |
 | история | `airglide/history.py` | кратък дневник на заявките за нов разговор |
 | контекст, T3 Code | `airglide/context.py` | базата на T3 Code (само четене), `t3 thread start/send`, git, последни файлове |
 
-Тестове: `python3 -m unittest discover -s tests -t .`
+Тестове: `python3 -m unittest discover -s tests -t .`; GitHub Actions ги пуска на Linux и на истински Mac
+(там и `tests/mac_smoke.py`: инсталиране, прозорци, снимки, микрофон, IPC, пускане на приложението).
