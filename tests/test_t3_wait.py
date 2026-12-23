@@ -64,3 +64,18 @@ class T3WaitTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class T3OpenTest(unittest.TestCase):
+    def test_web_link_becomes_app_link(self):
+        self.assertEqual(context.app_link("https://app.t3.codes/threads/4d25b401-af1f/c7644f8e-2a4b"),
+                         "t3code://threads/4d25b401-af1f/c7644f8e-2a4b")
+        self.assertIsNone(context.app_link("https://example.com/threads/a/b"))
+
+    def test_open_runs_the_app_link(self):
+        th = {"thread": {"title": "Build icons",
+                         "link": f"https://app.t3.codes/threads/env1/{TID}"}}
+        with mock.patch.object(context, "t3_show", return_value=th), \
+                mock.patch.object(context.subprocess, "Popen") as popen:
+            self.assertEqual(context.t3_open(TID), "Build icons")
+        self.assertEqual(popen.call_args[0][0], ["xdg-open", f"t3code://threads/env1/{TID}"])

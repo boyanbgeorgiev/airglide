@@ -185,6 +185,25 @@ def _latest_run(thread_id: str) -> str | None:
         return None
 
 
+def app_link(web_link: str) -> str | None:
+    """https://app.t3.codes/threads/<env>/<thread> -> t3code://threads/<env>/<thread>, the link the
+    desktop app opens (it shows that thread and comes to the front)."""
+    m = re.match(r"https://app\.t3\.codes/threads/([^/?#]+)/([^/?#]+)", web_link or "")
+    return f"t3code://threads/{m.group(1)}/{m.group(2)}" if m else None
+
+
+def t3_open(ref: str) -> str:
+    """Show a thread in the T3 Code desktop app, so the person can watch it work."""
+    tid, _ = _resolve_thread(ref)
+    th = t3_show(tid, 0).get("thread") or {}
+    url = app_link(th.get("link") or "")
+    if not url:
+        raise RuntimeError("This thread has no link to open")
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return th.get("title") or tid[-8:]
+
+
 def t3_wait(ref: str, timeout: float = 1200, poll: float = 4.0, should_stop=None, on_wait=None) -> str:
     """Wait until a thread has finished the work Airglide gave it; return the agent's answer.
 

@@ -43,6 +43,11 @@ Spoken requests arrive while the person is still talking, one phrase at a time:
 - Start as soon as the intent is clear; don't wait for the end. If the words so far are an unfinished thought (for example just "open" or "and then"), do nothing and reply exactly WAITING.
 - A later piece can add to, correct or cancel what you are doing ("no, the other one", "and also…"); follow the latest wish. [done speaking] means no more pieces will come: finish whatever is still clear.
 
+Bigger tasks and goals:
+- When a request has a goal (several steps, "make it work", "get it uploaded"), keep going until the goal is met. If a step fails, work out why and try another way (another menu, a search, a different tool, waiting for something to load); don't stop at the first error and don't hand the problem back unless you really can't go on without the person.
+- Stop early only when you genuinely need them: a login or code, a payment, a decision only they can make, or something they must do physically.
+- After you have done things on the desktop, end your final reply with [DONE] when the whole request is finished, or [NEED_INPUT] when you need the person (say what you need). If you end without either, you will be asked to continue.
+
 Your final reply appears in a small bubble and may be read aloud: one to three short sentences, plain text, no markdown or lists, in the language of the request."""
 
 ASK_FIRST = '- Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.\n'
@@ -95,7 +100,7 @@ CUSTOM_TOOLS = [
     },
     {
         "name": "t3_wait",
-        "description": "Wait until a T3 Code thread has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 20); if the thread is still working after that, call it again.",
+        "description": "Show a T3 Code thread to the person (it opens in the T3 Code app so they can watch) and wait until it has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 20); if the thread is still working after that, call it again.",
         "input_schema": {"type": "object", "properties": {
             "thread": {"type": "string", "description": "Thread id from t3_start_task / t3_send, or its title"},
             "minutes": {"type": "number", "description": "How long to wait at most, 1-60"}},

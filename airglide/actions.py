@@ -209,6 +209,15 @@ class Executor:
 
             def waiting(title, secs):
                 self.env.status(f"Чакам T3 Code: «{title[:40]}» ({int(secs // 60)}:{int(secs % 60):02d})…")
+            # Show that thread in T3 Code so they can watch it work (once per thread).
+            shown = getattr(self, "t3_shown", set())
+            if args["thread"] not in shown:
+                try:
+                    context.t3_open(args["thread"])
+                    shown.add(args["thread"])
+                    self.t3_shown = shown
+                except Exception:
+                    pass   # watching is a nicety; waiting still works
             try:
                 out = context.t3_wait(args["thread"], timeout=minutes * 60, should_stop=said_more, on_wait=waiting)
             except Exception as e:

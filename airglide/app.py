@@ -37,7 +37,17 @@ SHORTCUTS = {"toggle": ("Show or hide Airglide", [QT_META | QT_ALT | ord("G")], 
                       [QT_META | QT_ALT | ord("V")])}
 TALK_KEY = "Meta+Space"
 
-WAITING = "WAITING"   # the model's answer to an unfinished spoken thought
+WAITING = "WAITING"
+DONE_TAG, NEED_TAG = "[DONE]", "[NEED_INPUT]"
+MAX_NUDGES = 3      # times a task that stopped short of its goal is sent on its way again
+CONTINUE = ("[continue] You stopped without [DONE] or [NEED_INPUT], so the goal may not be met yet. Check "
+            "where things stand (take a screenshot if needed) and keep working towards the goal: if something "
+            "failed, try another way. End with [DONE] when it is finished, or [NEED_INPUT] if you really need "
+            "the person.")
+
+
+def strip_tags(text: str) -> str:
+    return re.sub(r"\s*\[(DONE|NEED_INPUT)\]\s*", " ", text or "").strip()   # the model's answer to an unfinished spoken thought
 STOP_WORDS = ("stop", "стоп", "спри", "cancel", "отказ", "откажи")
 YES_WORDS = ("да", "добре", "давай", "може", "потвърждавам", "yes", "ok", "okay", "окей", "go ahead")
 NO_WORDS = ("не", "недей", "no", "не го прави")
@@ -293,15 +303,22 @@ class Bar(QWidget):
             p.setBrush(QColor(214, 75, 91, 200))
             p.drawRoundedRect(QRectF(r.center().x() - w / 2, r.bottom() - 4, w, 3), 1.5, 1.5)
         elif self.busy:
+            # Working: a pulsing blue outline round the whole bar and a light sweeping along the
+            # bottom, so it is plain that Airglide is still doing something.
+            import math
+            pulse = 0.5 + 0.5 * math.sin(time.time() * 4.0)
+            p.setPen(QPen(QColor(124, 156, 255, int(90 + 140 * pulse)), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(r.adjusted(1, 1, -1, -1), 15, 15)
             t = (time.time() * 0.8) % 1.0
-            x = r.left() + 20 + (r.width() - 140) * t
-            g = QLinearGradient(x, 0, x + 100, 0)
+            x = r.left() + 20 + (r.width() - 180) * t
+            g = QLinearGradient(x, 0, x + 140, 0)
             g.setColorAt(0, QColor(124, 156, 255, 0))
-            g.setColorAt(0.5, QColor(124, 156, 255, 220))
+            g.setColorAt(0.5, QColor(150, 180, 255, 240))
             g.setColorAt(1, QColor(124, 156, 255, 0))
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(g))
-            p.drawRect(QRectF(x, r.bottom() - 4, 100, 3))
+            p.drawRoundedRect(QRectF(x, r.bottom() - 5, 140, 4), 2, 2)
 
 
 def _wrappable(text: str) -> str:
@@ -463,7 +480,8 @@ class SettingsDialog(QDialog):
         self.follow.setChecked(settings.follow_up)
         form.addRow("", self.follow)
         self.silence = QComboBox()
-        for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 2 s тишина", 2.0),
+        for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 1.5 s тишина", 1.5),
+                         ("след 2 s тишина", 2.0),
                          ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0)):
             self.silence.addItem(label, v)
         i = self.silence.findData(float(settings.silence_stop))
@@ -711,6 +729,7 @@ class Airglide(QObject):
         self.listener = self._make_listener()
         self._cloud_warned = ""
         self.target: dict | None = None
+        self.front: dict | None = None     # the window they were last in, whatever it is
         self.agent = None
         self.code_agent = None
         self.cancel = threading.Event()
@@ -850,7 +869,10 @@ class Airglide(QObject):
     def _place(self, activate: bool):
         """Top centre of the screen with their window (or where they dragged it to)."""
         h = self.bar.height()
-        ref = self.target["id"] if self.target else None
+        # Opening the bar must leave them where they were: if KWin hands the bar the focus, it goes
+        # back to the window they were in (T3 Code too), not to where Airglide would type.
+        here = self.front or self.target
+        ref = here["id"] if here else None
         pos = self.settings.extra.get("bar_pos") or {}
         dx, dy = int(pos.get("x", 0)), int(pos.get("y", BAR_TOP))
         threading.Thread(target=lambda: _safe(kwin.place_own, BAR_CAPTION, "top", BAR_WIDTH, h, dx, dy,
@@ -889,11 +911,15 @@ class Airglide(QObject):
         return bool(w) and not desktop.is_own(w) and not desktop.is_protected(w)
 
     def _on_activated(self, w: dict):
+        if w and not desktop.is_own(w):
+            self.front = w        # where they really are (T3 Code included): the bar gives focus back here
         if self._workable(w):
-            self.target = w
+            self.target = w       # where keys may go
 
     def _remember_target(self):
         w = _safe(kwin.active_window)
+        if w and not desktop.is_own(w):
+            self.front = w
         if self._workable(w):
             self.target = w
 
@@ -1067,6 +1093,7 @@ class Airglide(QObject):
     def _on_status(self, text: str):
         if text.strip().strip(".…").upper() == WAITING:
             return
+        text = strip_tags(text) if text else text   # [DONE] / [NEED_INPUT] are for Airglide, not for them
         if not text:   # just a refresh (a new request started)
             if self.voice:
                 self.live_status = ""
@@ -1326,9 +1353,23 @@ class Airglide(QObject):
         self.started.add(d)
         reply = self._ask_model(text)
         agent = self.code_agent if self.settings.effective_backend() == "subscription" else self.agent
-        if d in self.req_log and agent is not None:
-            self.req_log[d]["did"] += list(getattr(agent, "actions", []))
-        return reply
+        did = list(getattr(agent, "actions", [])) if agent is not None else []
+        # A task that did things but stopped without saying it is finished or needs them: send it
+        # on its way again (it may have given up at an error), a few times at most.
+        nudges = 0
+        while (did and nudges < MAX_NUDGES and not self.cancel.is_set()
+               and reply.strip().strip(".…").upper() != WAITING
+               and DONE_TAG not in reply and NEED_TAG not in reply
+               and not any(e["id"] == d for e in self.pending)):   # newer words from them come first
+            nudges += 1
+            if d in self.req_log:
+                self.req_log[d]["did"] += did
+            self.bridge.status.emit("Продължавам към целта…")
+            reply = self._ask_model(CONTINUE)
+            did = list(getattr(agent, "actions", [])) if agent is not None else []
+        if d in self.req_log:
+            self.req_log[d]["did"] += did
+        return strip_tags(reply)
 
     def _explain_error(self, e: Exception) -> str:
         try:
@@ -1361,7 +1402,7 @@ class Airglide(QObject):
             self.code_agent.settings = self.settings
             def answered(t):
                 if t and t.strip().strip(".…").upper() != WAITING:
-                    self.bridge.status.emit(t)
+                    self.bridge.status.emit(strip_tags(t))
             return self.code_agent.run(text, self.bridge.status.emit, on_answer=answered)
         key = config.get_api_key()
         if not key:

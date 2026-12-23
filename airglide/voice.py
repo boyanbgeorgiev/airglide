@@ -41,9 +41,29 @@ SENTENCES = [
     "Превърти надолу и отвори първия резултат в Google.",
     "Airglide, скролни надолу, още малко надолу, после нагоре.",
     "Смени таба и отвори ChatGPT в Zen, а после се върни в T3 Code.",
+    # Everyday commands, short and long.
+    "Затвори таба, върни се назад и презареди страницата.",
+    "Стоп. Да, пусни го. Не, другото.",
+    "Направи тази задача и я прати на агента в T3 Code.",
+    "Изчакай агента да свърши и качи файловете в Google Play конзолата.",
+    "Отвори последния имейл в Gmail и копирай кода за потвърждение.",
+    "Пиши на Мартин във Viber, че ще се обадя след половин час.",
+    "Скролни нагоре до началото и маркирай целия текст.",
+    # Numbers, dates, codes.
+    "Кодът е едно, осем, пет, пет, три, нула. Телефонът е нула осемстотин осемдесет и девет.",
+    "Сложи среща в Ритъм за петък, двадесет и седми декември, в четиринадесет и тридесет.",
+    # Mixed Bulgarian and English, as in work on code.
+    "Deploy-ни последния build и провери логовете в терминала.",
+    "Отвори pull request-а в GitHub и виж дали тестовете минават.",
+    "Can you open the developer console and check the account details?",
+    "Качи иконата и screenshot-ите в App Store Connect.",
+    # Their projects and apps.
+    "В StampR провери сертификата и времевия печат от B-Trust.",
+    "Отвори проекта toplo v2 и пусни нова задача за Android версията.",
 ]
 # Words they say all the time: mistakes on these are learned too, not only on "my words".
-COMMAND_WORDS = ["Airglide", "надолу", "нагоре", "скролни", "таба", "Zen", "ChatGPT", "T3 Code", "StampR"]
+COMMAND_WORDS = ["Airglide", "надолу", "нагоре", "скролни", "таба", "Zen", "ChatGPT", "T3 Code", "StampR",
+                 "Gmail", "Viber", "Google Play", "GitHub", "агента", "Ритъм", "B-Trust", "toplo"]
 
 
 def sentences(my_words: list[str]) -> list[str]:
