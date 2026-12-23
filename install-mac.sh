@@ -73,9 +73,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 say "Пакети (PySide6, pyobjc, Whisper… първия път ~300 MB)"
-"$EXE" -m ensurepip -q >/dev/null 2>&1 || true
-"$EXE" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
-"$EXE" -m pip install -q --upgrade PySide6-Essentials pyobjc-core pyobjc-framework-Cocoa \
+# uv installs straight into the app's own interpreter (it needs no pip of its own).
+uv pip install --quiet --python "$EXE" --break-system-packages --upgrade PySide6-Essentials pyobjc-core pyobjc-framework-Cocoa \
   pyobjc-framework-Quartz pyobjc-framework-ApplicationServices pyobjc-framework-AVFoundation \
   sounddevice numpy pillow anthropic httpx faster-whisper keyring sherpa-onnx
 
