@@ -43,7 +43,7 @@ STATUS_FOR_TOOL = {
     "point_at": "Показвам…", "list_windows": "Гледам прозорците…", "switch_to_app": "Превключвам…",
     "laptop_context": "Гледам какво става на лаптопа…", "t3_start_task": "Пращам към T3 Code…",
     "t3_send": "Пращам към T3 Code…", "open_url": "Отварям в Zen…",
-    "wait_until_done_speaking": "Чакам да довършиш…",
+    "wait_until_done_speaking": "Чакам да довършиш…", "t3_wait": "Чакам T3 Code…",
 }
 
 
@@ -98,6 +98,7 @@ class CodeAgent:
             cmd += ["--model", self.settings.code_model]
         env = {k: v for k, v in os.environ.items()
                if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL")}
+        env.setdefault("MCP_TOOL_TIMEOUT", str(65 * 60 * 1000))   # t3_wait may block up to an hour
         self.gen += 1
         gen = self.gen
         self.stderr_tail = []

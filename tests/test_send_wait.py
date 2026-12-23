@@ -67,14 +67,12 @@ class SendWaitTest(unittest.TestCase):
             self.assertEqual(executor(lambda: None).do("t3_send", {"thread": "x", "message": "m"}),
                              [("text", "Sent.")])
 
-    def test_enter_after_typing_waits_but_plain_enter_does_not(self):
-        seq = Seq(state(quiet=0), state(quiet=7))
+    def test_actions_never_wait_for_the_dictation(self):
+        seq = Seq(state(quiet=0))
         ex = executor(seq)
-        ex.do("key", {"combo": "Return"})          # nothing typed: no wait
-        self.assertEqual(seq.polls, 0)
-        ex.do("type_text", {"text": "Здрасти"})
+        ex.do("type_text", {"text": "времето в София"})
         ex.do("key", {"combo": "Return"})
-        self.assertGreaterEqual(seq.polls, 2)
+        self.assertEqual(seq.polls, 0)
         ex.env.vin.press.assert_called_with("Return", 1)
 
     def test_wait_tool_reports(self):

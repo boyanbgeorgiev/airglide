@@ -39,7 +39,11 @@ SENTENCES = [
     "Изпрати съобщение на Иван във Viber, че закъснявам с пет минути.",
     "Колко е четиристотин и двадесет делено на седем?",
     "Превърти надолу и отвори първия резултат в Google.",
+    "Airglide, скролни надолу, още малко надолу, после нагоре.",
+    "Смени таба и отвори ChatGPT в Zen, а после се върни в T3 Code.",
 ]
+# Words they say all the time: mistakes on these are learned too, not only on "my words".
+COMMAND_WORDS = ["Airglide", "надолу", "нагоре", "скролни", "таба", "Zen", "ChatGPT", "T3 Code", "StampR"]
 
 
 def sentences(my_words: list[str]) -> list[str]:
@@ -149,15 +153,20 @@ def learn(expected: str, heard: str, my_words: list[str]) -> dict[str, str]:
     e, h = _tokens(expected), _tokens(heard)
     sm = difflib.SequenceMatcher(None, [_norm(x) for x in e], [_norm(x) for x in h], autojunk=False)
     found = {}
-    words = [_norm(w) for w in my_words]
+    words = [_norm(w) for w in list(my_words) + COMMAND_WORDS]
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if tag != "replace":
             continue
-        right, wrong = " ".join(e[i1:i2]), " ".join(h[j1:j2])
-        if len(wrong) < 3 or len(wrong) > 40 or i2 - i1 > 4:
-            continue
-        if any(w in _norm(right) for w in words):
-            found[wrong] = right
+        # Same number of words on both sides: learn word by word ("Skydive скрони" -> two fixes),
+        # so each fix also applies on its own later; otherwise the phrase as a whole ("Т3 код").
+        block = (" ".join(e[i1:i2]), " ".join(h[j1:j2]))
+        whole_name = any(" " in w and w in _norm(block[0]) for w in words)   # "T3 Code" stays together
+        pairs = (list(zip(e[i1:i2], h[j1:j2])) if i2 - i1 == j2 - j1 > 1 and not whole_name else [block])
+        for right, wrong in pairs:
+            if len(wrong) < 3 or len(wrong) > 40 or len(right.split()) > 4:
+                continue
+            if any(w in _norm(right) for w in words):
+                found[wrong] = right
     return found
 
 

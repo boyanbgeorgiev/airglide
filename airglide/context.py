@@ -152,6 +152,81 @@ def _find_thread(ref: str) -> dict | None:
         next((t for t in threads if want in t["title"].lower()), None)
 
 
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# thread id -> its latest run id before Airglide sent it something (to know when that is done)
+_sent: dict[str, str | None] = {}
+
+
+def t3_show(thread_id: str, messages: int = 12) -> dict:
+    """A thread's state and latest messages, from the t3 CLI (the supported way to read it)."""
+    import json
+    r = subprocess.run([str(T3_CLI), "thread", "show", "--json", "--messages", str(messages), thread_id],
+                       capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        raise RuntimeError((r.stderr or r.stdout).strip()[:300] or "t3 thread show failed")
+    return json.loads(r.stdout)
+
+
+def _resolve_thread(ref: str) -> tuple[str, str]:
+    ref = (ref or "").strip()
+    m = UUID.search(ref.lower())
+    if m:
+        return m.group(0), ""
+    t = _find_thread(ref)
+    if not t:
+        raise RuntimeError(f"No recent T3 Code thread matches {ref!r}")
+    return t["id"], t["title"]
+
+
+def _latest_run(thread_id: str) -> str | None:
+    try:
+        return t3_show(thread_id, 0)["thread"].get("latestRunId")
+    except Exception:
+        return None
+
+
+def t3_wait(ref: str, timeout: float = 1200, poll: float = 4.0, should_stop=None, on_wait=None) -> str:
+    """Wait until a thread has finished the work Airglide gave it; return the agent's answer.
+
+    Done = not running, no active run, and (if Airglide sent it something) a newer run than the
+    one before that. Returns early if the agent asks for input/approval, if should_stop() says so,
+    or after timeout (then the model can call again).
+    """
+    tid, title = _resolve_thread(ref)
+    prev = _sent.get(tid, "")
+    began = time.time()
+    while True:
+        d = t3_show(tid)
+        th = d.get("thread") or {}
+        title = th.get("title") or title or tid[-8:]
+        status = th.get("status") or ""
+        running = status == "running" or bool(th.get("activeRunId"))
+        latest = th.get("latestRunId")
+        new_run = prev == "" or latest != prev
+        msgs = [m for m in d.get("messages") or [] if m.get("role") == "assistant" and (m.get("text") or "").strip()]
+        if th.get("pendingRequestCount"):
+            last = msgs[-1]["text"] if msgs else ""
+            return (f"T3 Code thread «{title}» (id {tid}) is waiting for an answer or approval from the person "
+                    f"and is paused. Its last message:\n{last[-4000:]}")
+        if not running and (new_run or time.time() - began > 45):
+            mine = [m["text"] for m in msgs if latest and m.get("runId") == latest] or [m["text"] for m in msgs[-1:]]
+            answer = "\n\n".join(mine).strip() or "(no text answer)"
+            bg = th.get("pendingBackgroundTasks") or []
+            note = f" It still has {len(bg)} background task(s), so it may post more later." if bg else ""
+            _sent.pop(tid, None)
+            return (f"T3 Code thread «{title}» (id {tid}) has finished (status: {status or 'idle'}).{note} "
+                    f"The agent's answer:\n{answer[-8000:]}")
+        if should_stop and should_stop():
+            return (f"Stopped waiting: the person said something new. T3 Code thread «{title}» (id {tid}) "
+                    "is still working; call t3_wait again when you need its result.")
+        if time.time() - began > timeout:
+            return (f"T3 Code thread «{title}» (id {tid}) is still working after {int(timeout / 60)} min. "
+                    "Call t3_wait again to keep waiting.")
+        if on_wait:
+            on_wait(title, time.time() - began)
+        time.sleep(poll)
+
+
 def t3_start(project: str, message: str) -> str:
     """Start a new T3 Code thread in a project (by name) with a task. Returns a short result."""
     if not T3_CLI.exists():
@@ -164,6 +239,11 @@ def t3_start(project: str, message: str) -> str:
                        text=True, timeout=60, cwd=p["path"] if Path(p["path"]).is_dir() else None)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip()[:300] or "t3 failed")
+    m = UUID.search(r.stdout.lower())
+    if m:
+        _sent[m.group(0)] = None   # a new thread: any finished run is the answer
+        return (f"Started a T3 Code thread in {p['title']}, thread id {m.group(0)}. "
+                "If the rest of the task needs its result, call t3_wait with this id.")
     return f"Started a T3 Code thread in {p['title']}: {r.stdout.strip()[:200]}"
 
 
@@ -171,11 +251,12 @@ def t3_send(thread: str, message: str) -> str:
     """Send a message to an existing T3 Code thread (queued if it is busy)."""
     if not T3_CLI.exists():
         raise RuntimeError("T3 Code's t3 command is not installed")
-    t = _find_thread(thread)
-    if not t:
-        raise RuntimeError(f"No recent T3 Code thread matches {thread!r}")
-    r = subprocess.run([str(T3_CLI), "thread", "send", t["id"], "-"], input=message, capture_output=True,
+    tid, title = _resolve_thread(thread)
+    before = _latest_run(tid)
+    r = subprocess.run([str(T3_CLI), "thread", "send", tid, "-"], input=message, capture_output=True,
                        text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip()[:300] or "t3 failed")
-    return f"Sent to T3 Code thread «{t['title']}»."
+    _sent[tid] = before
+    return (f"Sent to T3 Code thread «{title or tid[-8:]}» (id {tid}). "
+            "If the rest of the task needs its answer, call t3_wait with this id.")

@@ -46,8 +46,6 @@ CLICKS = {"left_click": (BTN_LEFT, 1), "right_click": (BTN_RIGHT, 1), "middle_cl
           "double_click": (BTN_LEFT, 2), "triple_click": (BTN_LEFT, 3)}
 
 
-# Enter after typing usually sends what was typed (chat, email, T3, search boxes).
-SEND_KEYS = {"return", "enter", "kp_enter", "ctrl+return", "ctrl+enter"}
 MAX_WAIT = 600.0
 
 
@@ -62,7 +60,6 @@ class Executor:
         self.shots = 0
         self.cancel = threading.Event()
         self.confirmed = False   # one approval covers the rest of the request
-        self.typed = False   # text typed and not yet sent with Enter (in the same app)
         self.t3_for = _NONE  # the request in which T3 Code was named, so it may be worked in
 
     # ------------------------------------------------------------ helpers
@@ -90,12 +87,7 @@ class Executor:
 
     # ------------------------------------------------------------ actions
     def do(self, name: str, args: dict) -> list:
-        out = self._do(name, args)
-        if name in ("type", "type_text"):
-            self.typed = True
-        elif name in ("open_url", "open_app", "switch_to_app"):
-            self.typed = False
-        return out
+        return self._do(name, args)
 
     def wait_for_dictation(self, what: str) -> str:
         """Hold a send until the person has finished dictating it.
@@ -111,7 +103,7 @@ class Executor:
         start, began, waited = st["phrases"], time.time(), False
         while st and st["active"] and (st["recognising"] or st["quiet"] < st["pause"]):
             if not waited:
-                self.env.status("Чакам да довършиш — спри микрофона, за да пратя…")
+                self.env.status("Ще го пратя, щом довършиш съобщението…")
                 waited = True
             self.check()
             if time.time() - began > MAX_WAIT:
@@ -206,6 +198,23 @@ class Executor:
             from . import context
             wins = [w for w in kwin.windows() if not desktop.is_own(w)]
             return [("text", context.snapshot(wins))]
+        if name == "t3_wait":
+            from . import context
+            minutes = max(1.0, min(float(args.get("minutes") or 20), 60.0))
+            started = time.time()
+
+            def said_more():
+                st = _safe_call(self.env.dictation)
+                return self.cancel.is_set() or bool(st and st.get("unread"))
+
+            def waiting(title, secs):
+                self.env.status(f"Чакам T3 Code: «{title[:40]}» ({int(secs // 60)}:{int(secs % 60):02d})…")
+            try:
+                out = context.t3_wait(args["thread"], timeout=minutes * 60, should_stop=said_more, on_wait=waiting)
+            except Exception as e:
+                raise ToolError(str(e))
+            self.check()
+            return [("text", out)]
         if name in ("t3_start_task", "t3_send"):
             from . import context
             where = args.get("project") or args.get("thread") or ""
@@ -267,10 +276,6 @@ class Executor:
             desktop.paste_text(vin, text or "", into)
         elif name == "key":
             combo = (text or args.get("combo") or "").strip()
-            if combo.lower().replace(" ", "") in SEND_KEYS and self.typed:
-                self.wait_for_dictation("sent (Enter was not pressed)")
-                into = self._focus_for_input(args.get("window"))   # waiting may have taken a while
-                self.typed = False
             if combo.lower().replace(" ", "") in RISKY_KEYS:
                 self.risky(f"Да натисна {combo}? Това може да затвори или изтрие нещо.")
             self.env.status(f"Натискам {combo}…")

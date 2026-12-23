@@ -8,7 +8,10 @@ class VoiceTest(unittest.TestCase):
 
     def test_learns_mistakes_on_their_words_only(self):
         self.assertEqual(voice.learn("Отвори Zen и влез в StampR.", "Отвори Зен и влез в Стампер.", self.WORDS),
-                         {"Стампер": "StampR"})
+                         {"Зен": "Zen", "Стампер": "StampR"})   # Zen is one of the everyday command words
+        self.assertEqual(voice.learn("Airglide, скролни надолу, още малко.", "Skydive, скрони Недобе, още малко.", []),
+                         {"Skydive": "Airglide", "скрони": "скролни", "Недобе": "надолу"})
+        self.assertEqual(voice.learn("Отвори сайта сега.", "Отвори сайтът сега.", []), {})   # not their words
         self.assertEqual(voice.learn("Пусни задача в T3 Code.", "Пусни задача в Т3 код.", self.WORDS),
                          {"Т3 код": "T3 Code"})
         self.assertEqual(voice.learn("Добави в Ритъм задача.", "Добави в ритъм задача.", self.WORDS), {})
