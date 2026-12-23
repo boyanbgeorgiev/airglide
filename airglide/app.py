@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
                                QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
 
-from . import commands, config, context, desktop, history, kwin
+from . import commands, config, context, desktop, history, kwin, plat
 from .inputdev import VirtualInput
 from .speech import (CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker, engine_label,
                      record_phrase)
@@ -35,7 +35,8 @@ QT_META, QT_ALT, QT_SPACE = 0x10000000, 0x08000000, 0x20
 SHORTCUTS = {"toggle": ("Show or hide Airglide", [QT_META | QT_ALT | ord("G")], []),
              "talk": ("Talk to Airglide", [QT_META | QT_SPACE, QT_META | QT_ALT | ord("V")],
                       [QT_META | QT_ALT | ord("V")])}
-TALK_KEY = "Meta+Space"
+TALK_KEY = plat.TALK_KEY
+TOGGLE_KEY = plat.TOGGLE_KEY
 
 WAITING = "WAITING"
 DONE_TAG, NEED_TAG = "[DONE]", "[NEED_INPUT]"
@@ -495,8 +496,8 @@ class SettingsDialog(QDialog):
         form.addRow("Спирай записа", self.silence)
         note = QLabel("Абонаментът ползва лимита ти в claude.ai (общ с Claude Code).\n"
                       "API ключът ползва кредитите в console.anthropic.com; пази се в KWallet.\n"
-                      f"Клавиши: Meta+Alt+G — лентата, {TALK_KEY} — говори. Сменят се в\n"
-                      "Системни настройки → Клавишни комбинации → Airglide.")
+                      f"Клавиши: {TOGGLE_KEY} — лентата, {TALK_KEY} — говори."
+                      + ("" if plat.MAC else " Сменят се в\nСистемни настройки → Клавишни комбинации → Airglide."))
         note.setStyleSheet("color:gray")
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -806,9 +807,9 @@ class Airglide(QObject):
         self.bar.installEventFilter(self)
 
         self.tray = QSystemTrayIcon(make_icon(), self)
-        self.tray.setToolTip("Airglide — Meta+Alt+G")
+        self.tray.setToolTip(f"Airglide — {TOGGLE_KEY}")
         self.menu = QMenu()
-        for text, fn in (("Покажи лентата  (Meta+Alt+G)", self.show_bar),
+        for text, fn in ((f"Покажи лентата  ({TOGGLE_KEY})", self.show_bar),
                          (f"Говори  ({TALK_KEY})", self.talk),
                          ("Настрой гласа ми…", self.open_voice_setup),
                          ("Нов разговор (без история)", self.new_conversation),
@@ -839,6 +840,9 @@ class Airglide(QObject):
         # Load the speech model in the background so the first "talk" is quick.
         self._load_listener()
         self._warm_model()
+        if plat.MAC:   # ask for what macOS must allow: Accessibility, Screen Recording
+            from . import macperm
+            QTimer.singleShot(1500, lambda: _safe(macperm.ask_first_time))
         # Apps fill in their accessibility trees (buttons by name) only while this is on.
         from . import a11y
         threading.Thread(target=lambda: _safe(a11y.enable), daemon=True).start()
@@ -1104,12 +1108,12 @@ class Airglide(QObject):
     def _show_engine(self, engine: str):
         if engine != getattr(self, "_engine_shown", None):
             self._engine_shown = engine
-            self.tray.setToolTip(f"Airglide — Meta+Alt+G\nГлас: {engine_label(engine)}")
+            self.tray.setToolTip(f"Airglide — {TOGGLE_KEY}\nГлас: {engine_label(engine)}")
 
     def _on_status(self, text: str):
         if text.strip().strip(".…").upper() == WAITING:
             return
-        text = strip_tags(text) if text else text   # [DONE] / [NEED_INPUT] are for Airglide, not for them
+        text = plat.ui(strip_tags(text)) if text else text   # [DONE] / [NEED_INPUT] are for Airglide, not for them
         if not text:   # just a refresh (a new request started)
             if self.voice:
                 self.live_status = ""
@@ -1595,7 +1599,7 @@ class Airglide(QObject):
                     named_t3 = w if desktop.is_protected(w) else None
             elif step.do == "key":
                 aim()
-                self.vin.press(step.arg)
+                self.vin.press(plat.keys(step.arg))
                 time.sleep(0.05)
             elif step.do == "type":
                 target = aim()
@@ -1681,15 +1685,20 @@ class Airglide(QObject):
         lines = []
         def row(ok, text):
             lines.append(("✅ " if ok else "❌ ") + text)
-        row(True, f"Виртуална клавиатура и мишка ({self.desktop_w}×{self.desktop_h})")
-        row(_safe(kwin.cursor) is not None, "Връзка с KWin (прозорци, курсор)")
-        try:
-            desktop.screenshot(self.desktop_w, self.desktop_h)
-            row(True, "Снимки на екрана (spectacle)")
-        except Exception as e:
-            row(False, f"Снимки на екрана: {e}")
-        row(bool(self.shortcuts_ok.get("toggle")), "Клавиш Meta+Alt+G")
-        row(bool(self.shortcuts_ok.get("talk")), "Клавиш Meta+Alt+V")
+        if plat.MAC:
+            from . import macperm
+            for ok, text in macperm.report():
+                row(ok, text)
+        else:
+            row(True, f"Виртуална клавиатура и мишка ({self.desktop_w}×{self.desktop_h})")
+            row(_safe(kwin.cursor) is not None, "Връзка с KWin (прозорци, курсор)")
+            try:
+                desktop.screenshot(self.desktop_w, self.desktop_h)
+                row(True, "Снимки на екрана (KWin)" if desktop._kwin_shots else "Снимки на екрана (spectacle)")
+            except Exception as e:
+                row(False, f"Снимки на екрана: {e}")
+        row(bool(self.shortcuts_ok.get("toggle")), f"Клавиш {TOGGLE_KEY}")
+        row(bool(self.shortcuts_ok.get("talk")), f"Клавиш {TALK_KEY}")
         row(self.listener._model is not None, f"Локално разпознаване (whisper {self.listener.model_size})"
             + ("" if self.listener._model is not None else " — още се зарежда"))
         from . import voice
@@ -1734,6 +1743,10 @@ def main(argv: list[str]) -> int:
         return 0
     QGuiApplication.setDesktopFileName("airglide")
     app = QApplication(argv)
+    if plat.MAC:
+        # A menu bar app: no Dock icon, and showing the bar doesn't pull the person out of their app.
+        from AppKit import NSApplication
+        NSApplication.sharedApplication().setActivationPolicy_(1)   # accessory
     app.setApplicationName("Airglide")
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(make_icon())

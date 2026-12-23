@@ -1,4 +1,4 @@
-"""Listening (microphone + Whisper) and speaking (espeak-ng).
+"""Listening (microphone + Whisper) and speaking (espeak-ng on Linux, say on macOS).
 
 Dictation streams: every phrase that ends in a short pause is transcribed in
 the background (Groq when there is a key, else Whisper on this computer) and
@@ -15,6 +15,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
@@ -256,6 +257,15 @@ class GroqTranscriber:
         raise last_error or RuntimeError("Groq не отговори")
 
 
+def mic_command() -> list[str]:
+    """A process that writes the microphone to stdout: 16 kHz mono s16."""
+    if sys.platform == "darwin":
+        return [sys.executable, "-m", "airglide.mac.rec"]
+    if shutil.which("pw-record"):
+        return ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
+    return ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
+
+
 class Listener:
     def __init__(self, model_size: str = "small", language: str = "", cloud=None):
         self.model_size = model_size
@@ -368,9 +378,7 @@ class Listener:
         self.cloud_error = ""
         self.last_voice, self.mid_phrase, self._put, self._done = time.time(), False, 0, 0
         self.engine = ""   # a new dictation: show what it will use until a phrase says otherwise
-        cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
-        if not shutil.which("pw-record"):
-            cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
+        cmd = mic_command()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         texts: list[str] = []
@@ -527,9 +535,7 @@ class Listener:
 def record_phrase(on_level=None, quiet: float = 1.3, max_seconds: float = 20.0,
                   stop: threading.Event | None = None) -> bytes:
     """Record one spoken phrase: from the first sound until `quiet` seconds of silence."""
-    cmd = ["pw-record", "--rate", str(RATE), "--channels", "1", "--format", "s16", "-"]
-    if not shutil.which("pw-record"):
-        cmd = ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
+    cmd = mic_command()
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     audio = bytearray()
     noise, heard, last_loud, started = None, False, time.time(), time.time()
@@ -571,12 +577,17 @@ class Speaker:
 
     def say(self, text: str) -> None:
         self.stop()
-        if not text or not shutil.which("espeak-ng"):
+        bg = bool(re.search(r"[а-яА-Я]", text or ""))
+        clean = re.sub(r"[*_`#>]", "", text or "")
+        if not clean:
             return
-        voice = "bg" if re.search(r"[а-яА-Я]", text) else "en-us"
-        clean = re.sub(r"[*_`#>]", "", text)
-        self._proc = subprocess.Popen(["espeak-ng", "-v", voice, "-s", "165", clean],
-                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if sys.platform == "darwin":
+            cmd = ["say", "-r", "190"] + (["-v", "Daria"] if bg else []) + [clean]   # Daria: macOS Bulgarian voice
+        elif shutil.which("espeak-ng"):
+            cmd = ["espeak-ng", "-v", "bg" if bg else "en-us", "-s", "165", clean]
+        else:
+            return
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     @property
     def speaking(self) -> bool:

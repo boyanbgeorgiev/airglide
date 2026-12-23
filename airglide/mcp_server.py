@@ -13,6 +13,7 @@ import traceback
 
 from . import desktop, kwin
 from .actions import Cancelled, Env, Executor, ToolError
+from .plat import fit
 
 # Claude Code passes images up to 2000 px on as they are; checked: coordinates come back exact.
 MAX_EDGE = 2000
@@ -188,7 +189,7 @@ def main() -> None:
                 "serverInfo": {"name": "airglide", "version": "0.2.0"}}})
         elif method == "tools/list":
             send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
-                {"name": n, "description": d, "inputSchema": s} for n, d, s in TOOLS]}})
+                {"name": n, "description": fit(d), "inputSchema": s} for n, d, s in TOOLS]}})
         elif method == "tools/call":
             params = msg.get("params") or {}
             if ex is None:

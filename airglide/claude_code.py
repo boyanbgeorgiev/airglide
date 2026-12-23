@@ -52,7 +52,8 @@ STATUS_FOR_TOOL = {
 
 def claude_path() -> str | None:
     return shutil.which("claude") or next(
-        (str(p) for p in (Path.home() / ".local/bin/claude", Path.home() / ".claude/local/claude") if p.exists()), None)
+        (str(p) for p in (Path.home() / ".local/bin/claude", Path.home() / ".claude/local/claude",
+                          Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")) if p.exists()), None)
 
 
 def logged_in() -> bool:

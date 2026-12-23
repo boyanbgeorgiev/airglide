@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -17,6 +18,8 @@ from pathlib import Path
 from PIL import Image
 
 from . import kwin
+
+MAC = sys.platform == "darwin"
 
 TERMINALS = {"konsole", "org.kde.konsole", "kitty", "alacritty", "foot", "wezterm",
              "org.wezfurlong.wezterm", "gnome-terminal-server", "org.gnome.ptyxis", "ptyxis",
@@ -55,21 +58,66 @@ class Shot:
     height: int
     desktop_w: int      # desktop size in pixels the input device uses
     desktop_h: int
+    ox: float = 0.0     # desktop point at the image's top left (macOS: a screen left of / above the main one)
+    oy: float = 0.0
 
     def to_desktop(self, x: float, y: float) -> tuple[float, float]:
         x = min(max(x, 0), self.width - 1)
         y = min(max(y, 0), self.height - 1)
-        return x * self.desktop_w / self.width, y * self.desktop_h / self.height
+        return self.ox + x * self.desktop_w / self.width, self.oy + y * self.desktop_h / self.height
 
     def to_image(self, x: float, y: float) -> tuple[int, int]:
-        return round(x * self.width / self.desktop_w), round(y * self.height / self.desktop_h)
+        return (round((x - self.ox) * self.width / self.desktop_w),
+                round((y - self.oy) * self.height / self.desktop_h))
+
+
+def desktop_bounds() -> tuple[float, float, int, int]:
+    """(left, top, width, height) of all screens together, in desktop pixels / points."""
+    screens = kwin.screens()
+    x0 = min(s["x"] for s in screens)
+    y0 = min(s["y"] for s in screens)
+    w = max(s["x"] + s["w"] for s in screens) - x0
+    h = max(s["y"] + s["h"] for s in screens) - y0
+    return x0, y0, int(w), int(h)
 
 
 def desktop_size() -> tuple[int, int]:
+    if MAC:
+        _, _, w, h = desktop_bounds()
+        return w, h
     screens = kwin.screens()
     w = max(s["x"] + s["w"] for s in screens)
     h = max(s["y"] + s["h"] for s in screens)
     return int(w), int(h)
+
+
+def _mac_capture() -> Image.Image:
+    """All screens in one picture (Retina pixels). Needs the Screen Recording permission."""
+    try:
+        import Quartz
+        cg = Quartz.CGWindowListCreateImage(Quartz.CGRectInfinite, Quartz.kCGWindowListOptionOnScreenOnly,
+                                            Quartz.kCGNullWindowID, Quartz.kCGWindowImageDefault)
+        if cg is not None:
+            w, h = Quartz.CGImageGetWidth(cg), Quartz.CGImageGetHeight(cg)
+            data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(cg))
+            return Image.frombuffer("RGBA", (w, h), bytes(data), "raw", "BGRA",
+                                    Quartz.CGImageGetBytesPerRow(cg), 1)
+    except Exception:
+        pass
+    x0, y0, w, h = desktop_bounds()
+    fd, path = tempfile.mkstemp(prefix="airglide-shot-", suffix=".png")
+    os.close(fd)
+    try:
+        subprocess.run(["screencapture", "-x", "-t", "png", f"-R{int(x0)},{int(y0)},{w},{h}", path],
+                       check=True, timeout=15)
+        img = Image.open(path)
+        img.load()
+        return img
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
 
 
 _kwin_shots = True   # False once KWin has said no: then spectacle every time
@@ -123,8 +171,17 @@ def _spectacle() -> Image.Image:
     return img
 
 
+def capture() -> Image.Image:
+    if MAC:
+        return _mac_capture()
+    return kwin_capture() or _spectacle()
+
+
 def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max_edge: int = MAX_EDGE) -> Shot:
-    img = kwin_capture() or _spectacle()
+    ox = oy = 0.0
+    if MAC:
+        ox, oy, desktop_w, desktop_h = desktop_bounds()
+    img = capture()
     img = img.convert("RGB")
     # spectacle captures in physical pixels; the input device works in logical ones.
     w, h = resized_size(img.width, img.height, max_edge, max_tokens)
@@ -132,13 +189,13 @@ def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max
         img = img.resize((w, h), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=85)
-    return Shot(buf.getvalue(), w, h, desktop_w, desktop_h)
+    return Shot(buf.getvalue(), w, h, desktop_w, desktop_h, ox, oy)
 
 
 def zoom(region, shot: Shot) -> bytes:
     """Returns JPEG bytes."""
     """Crop a region (in Claude's screenshot coordinates) from a fresh full-resolution capture."""
-    img = (kwin_capture() or _spectacle()).convert("RGB")
+    img = capture().convert("RGB")
     x0, y0, x1, y1 = region
     sx, sy = img.width / shot.width, img.height / shot.height
     box = (int(min(x0, x1) * sx), int(min(y0, y1) * sy), int(max(x0, x1) * sx), int(max(y0, y1) * sy))
@@ -185,10 +242,48 @@ def _app_dirs() -> list[Path]:
 _apps_cache: tuple[float, list[App]] | None = None
 
 
+MAC_APP_DIRS = [Path("/Applications"), Path("/Applications/Utilities"), Path("/System/Applications"),
+                Path("/System/Applications/Utilities"), Path.home() / "Applications",
+                Path("/System/Library/CoreServices/Applications")]
+
+
+def _mac_apps() -> list[App]:
+    """.app bundles: name, display name, the Bulgarian name if the app has one."""
+    import plistlib
+    found: dict[str, App] = {}
+    for d in MAC_APP_DIRS:
+        if not d.is_dir():
+            continue
+        for app in sorted(d.glob("*.app")):
+            try:
+                info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+            except Exception:
+                info = {}
+            bid = str(info.get("CFBundleIdentifier") or app.stem)
+            if bid in found:
+                continue
+            names = [app.stem, str(info.get("CFBundleDisplayName") or ""), str(info.get("CFBundleName") or "")]
+            for lproj in ("bg.lproj", "bg_BG.lproj"):
+                strings = app / "Contents/Resources" / lproj / "InfoPlist.strings"
+                if strings.exists():
+                    try:
+                        loc = plistlib.loads(strings.read_bytes())
+                        names += [str(loc.get("CFBundleDisplayName") or ""), str(loc.get("CFBundleName") or "")]
+                    except Exception:
+                        pass
+            names.append(bid.split(".")[-1])
+            found[bid] = App(bid, str(app), app.stem, [n for n in names if n], "")
+    return list(found.values())
+
+
 def apps() -> list[App]:
     global _apps_cache
     if _apps_cache and time.time() - _apps_cache[0] < 120:
         return _apps_cache[1]
+    if MAC:
+        result = _mac_apps()
+        _apps_cache = (time.time(), result)
+        return result
     found: dict[str, App] = {}
     for d in _app_dirs():
         for f in sorted(d.rglob("*.desktop")):
@@ -232,11 +327,27 @@ ALIASES = {
 }
 
 
+MAC_ALIASES = {
+    "калкулатор": "calculator", "калкулатора": "calculator", "kcalc": "calculator",
+    "терминал": "terminal", "терминала": "terminal", "konsole": "terminal", "конзола": "terminal",
+    "файлове": "finder", "files": "finder", "file manager": "finder", "файловия мениджър": "finder",
+    "finder": "finder", "файндър": "finder", "dolphin": "finder",
+    "настройки": "system settings", "settings": "system settings", "systemsettings": "system settings",
+    "текстов редактор": "textedit", "text editor": "textedit", "бележник": "textedit", "notepad": "textedit",
+    "kwrite": "textedit", "бележки": "notes", "notes": "notes", "поща": "mail", "mail": "mail",
+    "календар": "calendar", "съобщения": "messages", "сафари": "safari", "снимки": "photos",
+    "музика": "music", "спотифай": "spotify", "вайбър": "viber", "телеграм": "telegram",
+    "хром": "google chrome", "гугъл хром": "google chrome", "chrome": "google chrome",
+    "файърфокс": "firefox", "зен": "zen", "дискорд": "discord", "слак": "slack",
+    "браузър": "browser", "браузъра": "browser",
+}
+
+
 def find_app(query: str) -> App | None:
     q = _norm(query)
-    q = _norm(ALIASES.get(q, q))
+    q = _norm((MAC_ALIASES if MAC else ALIASES).get(q, q))
     if q in ("browser",):
-        q = _norm(default_browser_name() or "firefox")
+        q = _norm((default_browser_name() or "safari").split(".")[-1] if MAC else (default_browser_name() or "firefox"))
     best, best_score = None, -1.0
     for app in apps():
         for i, n in enumerate(app.names):
@@ -266,6 +377,15 @@ _browser_name: list = []
 def default_browser_name() -> str | None:
     if _browser_name:
         return _browser_name[0]
+    if MAC:   # the bundle id of the app that opens https links, e.g. com.apple.safari
+        try:
+            from AppKit import NSBundle, NSURL, NSWorkspace
+            url = NSWorkspace.sharedWorkspace().URLForApplicationToOpenURL_(NSURL.URLWithString_("https://"))
+            bid = NSBundle.bundleWithURL_(url).bundleIdentifier() if url else None
+            _browser_name.append(str(bid).lower() if bid else None)
+        except Exception:
+            _browser_name.append(None)
+        return _browser_name[0]
     try:
         out = subprocess.run(["xdg-settings", "get", "default-web-browser"], capture_output=True,
                              text=True, timeout=3).stdout.strip()
@@ -276,6 +396,10 @@ def default_browser_name() -> str | None:
 
 
 def launch(app: App) -> None:
+    if MAC:
+        subprocess.Popen(["open", "-a", app.path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        return
     exe = shutil.which("gtk-launch")
     if exe:
         cmd = [exe, app.id.removesuffix(".desktop")]
@@ -290,7 +414,10 @@ def is_own(w: dict | None) -> bool:
 
 
 BROWSERS = {"zen", "firefox", "chromium", "chrome", "google-chrome", "brave", "brave-browser", "vivaldi",
-            "opera", "microsoft-edge", "librewolf", "floorp", "org.mozilla.firefox"}
+            "opera", "microsoft-edge", "librewolf", "floorp", "org.mozilla.firefox",
+            "safari", "com.apple.safari", "com.google.chrome", "company.thebrowser.browser", "arc",
+            "app.zen-browser.zen", "com.brave.browser", "com.microsoft.edgemac", "org.mozilla.firefox",
+            "com.vivaldi.vivaldi", "com.operasoftware.opera", "app.zen-browser"}
 # Apps whose window titles echo conversation or command text: a title match there is
 # usually an accident (a T3 Code thread called "Google Play …" is not Google Play).
 CHATTY_TITLES = {"com.t3tools.t3code", "t3code", "t3 code", "konsole", "org.kde.konsole", "kitty", "alacritty",
@@ -359,8 +486,10 @@ def open_url(url: str, timeout: float = 6.0) -> dict | None:
     """Open an address in a new tab of the default browser (Zen) and bring it to the front."""
     url = normalize_url(url)
     browser = default_browser_name() or "zen-browser"
-    exe = shutil.which(browser) or shutil.which("zen-browser")
-    if exe:
+    exe = None if MAC else (shutil.which(browser) or shutil.which("zen-browser"))
+    if MAC:
+        cmd = ["open", url]
+    elif exe:
         cmd = [exe, url]
     elif shutil.which("gtk-launch"):
         cmd = ["gtk-launch", browser, url]
@@ -386,7 +515,7 @@ def find_window(query: str, allow_protected: bool = False) -> dict | None:
     titles are free text (chat and terminal apps, editors) last. T3 Code is left out unless
     allow_protected.
     """
-    q = _norm(ALIASES.get(_norm(query), query))
+    q = _norm((MAC_ALIASES if MAC else ALIASES).get(_norm(query), query))
     app = find_app(query)
     app_keys = set()
     if app:
@@ -427,14 +556,14 @@ def wait_for_window(query: str, timeout: float = 8.0) -> dict | None:
 
 def clipboard_get() -> bytes | None:
     try:
-        r = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=2)
+        r = subprocess.run(["pbpaste"] if MAC else ["wl-paste", "--no-newline"], capture_output=True, timeout=2)
         return r.stdout if r.returncode == 0 else None
     except Exception:
         return None
 
 
 def clipboard_set(data: bytes) -> None:
-    subprocess.run(["wl-copy"], input=data, timeout=3)
+    subprocess.run(["pbcopy"] if MAC else ["wl-copy"], input=data, timeout=3)
 
 
 def paste_text(vin, text: str, target: dict | None) -> None:
@@ -443,7 +572,7 @@ def paste_text(vin, text: str, target: dict | None) -> None:
     clipboard_set(text.encode())
     time.sleep(0.08)
     app = ((target or {}).get("app") or "").lower()
-    combo = "ctrl+shift+v" if app in TERMINALS else "ctrl+v"
+    combo = "cmd+v" if MAC else "ctrl+shift+v" if app in TERMINALS else "ctrl+v"
     vin.press(combo)
     time.sleep(0.25)
     if previous is not None:

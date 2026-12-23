@@ -9,8 +9,11 @@ import ast
 import datetime as dt
 import operator
 import re
+import sys
 from dataclasses import dataclass, field
 from urllib.parse import quote_plus
+
+MAC = sys.platform == "darwin"
 
 
 @dataclass
@@ -257,9 +260,9 @@ def _single(t: str, bg: bool) -> Plan | None:
         return Plan([], (f"Днес е {days_bg[now.weekday()]}, {now:%d.%m.%Y}." if bg
                          else f"Today is {now:%A, %d %B %Y}."))
     if t in ("take a screenshot", "screenshot", "направи скрийншот", "снимай екрана", "снимка на екрана"):
-        return Plan([Step("run", "spectacle")], "")
+        return Plan([Step("key", "cmd+shift+3") if MAC else Step("run", "spectacle")], "")
     if t in ("lock the screen", "lock screen", "lock", "заключи екрана", "заключи"):
-        return Plan([Step("run", "loginctl lock-session")], "")
+        return Plan([Step("key", "ctrl+cmd+q") if MAC else Step("run", "loginctl lock-session")], "")
 
     m = CALC_RE.match(t)
     if m:

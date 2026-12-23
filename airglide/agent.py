@@ -15,6 +15,7 @@ import anthropic
 
 from . import kwin
 from .actions import Cancelled, Env, Executor, ToolError
+from .plat import fit
 
 HALT = "Not executed: an earlier computer action in this turn failed."
 SESSION_IDLE = 600          # seconds before a follow-up starts a fresh conversation
@@ -58,7 +59,8 @@ NO_ASKING = ("- The person has turned confirmations off: do what they ask, inclu
 
 def system_prompt(settings) -> str:
     """The system prompt; without the ask-first rule when they turned confirmations off."""
-    return SYSTEM if getattr(settings, "confirm_risky", True) else SYSTEM.replace(ASK_FIRST, NO_ASKING)
+    text = SYSTEM if getattr(settings, "confirm_risky", True) else SYSTEM.replace(ASK_FIRST, NO_ASKING)
+    return fit(text, note=True)
 
 
 CUSTOM_TOOLS = [
@@ -161,7 +163,8 @@ CUSTOM_TOOLS = [
         "strict": True,
     },
 ]
-TOOLS = [{"type": "computer_toolset_20260801"}, *CUSTOM_TOOLS]
+TOOLS = [{"type": "computer_toolset_20260801"},
+         *[dict(t, description=fit(t["description"])) for t in CUSTOM_TOOLS]]
 
 
 def request_context(target: dict | None, fresh: bool = False) -> str:

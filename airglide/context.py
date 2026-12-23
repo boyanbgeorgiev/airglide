@@ -13,6 +13,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
 import urllib.parse
 from datetime import datetime, timezone
@@ -199,7 +200,7 @@ def t3_open(ref: str) -> str:
     url = app_link(th.get("link") or "")
     if not url:
         raise RuntimeError("This thread has no link to open")
-    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
     return th.get("title") or tid[-8:]
 

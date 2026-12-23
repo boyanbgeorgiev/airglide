@@ -10,9 +10,12 @@ window's client origin from KWin.
 from __future__ import annotations
 
 import re
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
+
+MAC = sys.platform == "darwin"   # there: macOS Accessibility (airglide.mac.ax) instead of AT-SPI
 
 ROLES = {"button", "menu button", "switch", "push button", "toggle button", "link", "menu item", "check menu item", "radio menu item",
          "page tab", "check box", "radio button", "list item", "entry", "password text", "combo box",
@@ -46,6 +49,9 @@ class Elem:
 
 def available() -> bool:
     try:
+        if MAC:
+            from .mac import ax
+            return ax.trusted()
         import pyatspi  # noqa: F401
         return True
     except Exception:
@@ -55,6 +61,8 @@ def available() -> bool:
 def enable() -> bool:
     """Turn accessibility on for the session (apps started from now on fill in their trees;
     Qt apps also start at once)."""
+    if MAC:
+        return True   # Chromium apps are woken one by one (ax.wake)
     try:
         import dbus
         bus = dbus.SessionBus()
@@ -181,6 +189,10 @@ def _walk(frame, budget: float) -> list:
 
 def elements(win: dict, budget: float = 2.5) -> list[Elem]:
     """What can be seen in window `win` (a kwin window dict), in reading order."""
+    if MAC:
+        from .mac import ax
+        with _lock:
+            return ax.elements(win, budget)
     with _lock:
         app = _app_for(win)
         if app is None:
@@ -252,6 +264,9 @@ def _do_action(acc) -> bool:
 def press(e: Elem) -> bool:
     """Press it through its own action (no pointer needed), or through the button it is the
     label of. False if none worked: then click its centre instead."""
+    if MAC:
+        from .mac import ax
+        return ax.press(e)
     acc = e.acc
     for _ in range(3):
         if acc is None:
@@ -268,6 +283,9 @@ def press(e: Elem) -> bool:
 
 
 def focus(e: Elem) -> bool:
+    if MAC:
+        from .mac import ax
+        return ax.focus(e)
     try:
         return bool(e.acc.queryComponent().grabFocus())
     except Exception:
