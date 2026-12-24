@@ -273,4 +273,5 @@ Claude вижда екрана (снимка при нужда), кликва, �
 | контекст, T3 Code | `airglide/context.py` | базата на T3 Code (само четене), `t3 thread start/send`, git, последни файлове |
 
 Тестове: `python3 -m unittest discover -s tests -t .`; GitHub Actions ги пуска на Linux и на истински Mac
-(там и `tests/mac_smoke.py`: инсталиране, прозорци, снимки, микрофон, IPC, пускане на приложението).
+(Intel и Apple Silicon; там и `tests/mac_smoke.py`: инсталиране, прозорци, снимки, микрофон, IPC, пускане на
+приложението, второ инсталиране с `curl | bash` от GitHub).
