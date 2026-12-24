@@ -21,8 +21,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-26, macos-15-intel]
+        os: [macos-15-intel, macos-latest]
     runs-on: ${{ matrix.os }}
+    # Apple Silicon runners for public repos are often out of capacity; don't fail the run for that.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
