@@ -105,7 +105,9 @@ if os.environ.pop("AIRGLIDE_BUNDLE", None) == "1":
             os.replace(_log, _log + ".old")
         sys.stdout = sys.stderr = open(_log, "a", buffering=1, encoding="utf-8")
         import faulthandler
+        import signal
         faulthandler.enable(sys.stderr)
+        faulthandler.register(signal.SIGUSR1, file=sys.stderr, all_threads=True)   # kill -USR1: where it is
     except OSError:
         pass
     from airglide.app import main
