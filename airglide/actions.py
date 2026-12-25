@@ -234,6 +234,22 @@ class Executor:
             return [("text", "approved" if ok else "declined")]
         if name == "find_elements":
             return [("text", self._find_elements(args))]
+        if name == "read_text":
+            return [("text", self._read_text(args))]
+        if name == "clipboard":
+            if args.get("text") is not None:
+                desktop.clipboard_set(str(args["text"]).encode())
+                return [("text", "Copied to the clipboard.")]
+            data = desktop.clipboard_get() or b""
+            got = data.decode("utf-8", "replace")
+            return [("text", f"The clipboard holds:\n{got[:20000]}" if got.strip() else "The clipboard is empty.")]
+        if name == "t3_read":
+            from . import context
+            self.env.status("Чета чата в T3 Code…")
+            try:
+                return [("text", context.t3_read(args.get("thread") or "current", args.get("messages") or 12))]
+            except Exception as e:
+                raise ToolError(str(e))
         if name == "click_element":
             return self._click_element(args)
         if name == "steps":
@@ -244,15 +260,17 @@ class Executor:
             return [("text", context.snapshot(wins))]
         if name == "t3_wait":
             from . import context
-            minutes = max(1.0, min(float(args.get("minutes") or 20), 60.0))
+            minutes = max(1.0, min(float(args.get("minutes") or 60), 60.0))
             started = time.time()
 
             def said_more():
                 st = _safe_call(self.env.dictation)
                 return self.cancel.is_set() or bool(st and st.get("unread"))
 
-            def waiting(title, secs):
-                self.env.status(f"Чакам T3 Code: «{title[:40]}» ({int(secs // 60)}:{int(secs % 60):02d})…")
+            def waiting(title, secs, latest=""):
+                line = f"Чакам T3 Code: «{title[:40]}» ({int(secs // 60)}:{int(secs % 60):02d})"
+                latest = " ".join((latest or "").split())
+                self.env.status(line + (f" — агентът: {latest[-160:]}…" if latest else "…"))
             # Show that thread in T3 Code so they can watch it work (once per thread).
             shown = getattr(self, "t3_shown", set())
             if args["thread"] not in shown:
@@ -363,6 +381,18 @@ class Executor:
             else:
                 raise ToolError("Not clicked: that is T3 Code. " + desktop.PROTECTED_MSG)
         return w
+
+    def _read_text(self, args: dict) -> str:
+        from . import a11y
+        if not a11y.available():
+            raise ToolError("The accessibility tree is not available here; take a screenshot instead.")
+        w = self._window_for(args.get("window"), acting=False)
+        self.env.status("Чета текста на екрана…")
+        text = a11y.text_of(w, limit=int(args.get("max_chars") or 12000), whole_page=bool(args.get("whole_page")))
+        where = f"{w.get('app')}: \"{w.get('title', '')[:80]}\""
+        if not text.strip():
+            raise ToolError(f"{where} shows no readable text through accessibility; take a screenshot instead.")
+        return f"Text of {where}:\n{text}"
 
     def _find_elements(self, args: dict) -> str:
         from . import a11y

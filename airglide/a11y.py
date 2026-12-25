@@ -292,6 +292,130 @@ def focus(e: Elem) -> bool:
         return False
 
 
+# Roles whose text is a whole page or panel made of other pieces: read their children instead.
+CONTAINERS = {"frame", "window", "application", "document web", "document frame", "scroll pane",
+              "panel", "filler", "internal frame", "viewport", "embedded", "page tab list", "tool bar",
+              "menu bar", "tree", "table", "list", "form", "landmark", "grouping", "redundant object"}
+EMBED = "\ufffc"   # where a child object sits inside its parent's text
+
+
+def _expand(node, text: str, depth: int = 0) -> str:
+    """A paragraph's text with its inline children (links, bold…) put back where they sit."""
+    if EMBED not in text or depth > 4:
+        return text.replace(EMBED, "")
+    out, k = [], 0
+    for ch in text:
+        if ch != EMBED:
+            out.append(ch)
+            continue
+        try:
+            child = node.getChildAtIndex(k)
+            k += 1
+            t = child.queryText().getText(0, -1) if child is not None else ""
+        except Exception:
+            t = ""
+        out.append(_expand(child, t, depth + 1) if t else "")
+    return "".join(out)
+
+
+def _quick_timeout() -> None:
+    """An app that does not answer (a busy browser tab) must not hold a read up for 25 s."""
+    try:
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        Atspi.set_timeout(1500, 15000)
+    except Exception:
+        pass
+
+
+def _pages(frame, end: float) -> list:
+    """The web pages showing in a window (role "document web"). Through the app's Collection
+    (one call); a walk would also touch sleeping background tabs, which can hang for seconds."""
+    import pyatspi
+    try:
+        col = frame.queryCollection()
+        rule = col.createMatchRule(pyatspi.StateSet(pyatspi.STATE_SHOWING).raw(), col.MATCH_ALL, {},
+                                   col.MATCH_NONE, [pyatspi.ROLE_DOCUMENT_WEB], col.MATCH_ANY, [],
+                                   col.MATCH_NONE, False)
+        found = list(col.getMatches(rule, col.SORT_ORDER_CANONICAL, 4, True))
+    except Exception:
+        return []
+    return list(reversed(found))   # the stack pops the first page first
+
+
+NAMED = {"image", "link", "push button", "button", "heading", "label", "static", "list item",
+         "page tab", "menu item", "check box", "radio button", "toggle button"}
+
+
+def text_of(win: dict, limit: int = 12000, budget: float = 4.0, whole_page: bool = False) -> str:
+    """The readable text a window shows (page, chat, document), in reading order, one block per
+    line: headings marked with #, fields with their value, pictures as [image: …]. For a browser,
+    only the page. whole_page: also the parts of the page scrolled out of view.
+    '' when the app exposes none."""
+    if MAC:
+        from .mac import ax
+        with _lock:
+            return ax.text_of(win, limit, budget)
+    import pyatspi
+    _quick_timeout()
+    with _lock:
+        app = _app_for(win)
+        frame = _frame(app, win) if app is not None else None
+        if frame is None:
+            return ""
+        pages = _pages(frame, time.time() + budget)
+        out, size, end, n = [], 0, time.time() + budget, 0
+        stack = list(pages) or [frame]
+        anywhere = whole_page and bool(pages)   # inside a page, off-screen parts count too
+        last = None
+        while stack and n < MAX_NODES * 2 and time.time() < end and size < limit:
+            node = stack.pop()
+            n += 1
+            try:
+                if node is not frame and node not in pages and not anywhere \
+                        and not node.getState().contains(pyatspi.STATE_SHOWING):
+                    continue
+                role = node.getRoleName()
+            except Exception:
+                continue
+            text = None
+            if role not in CONTAINERS:
+                try:
+                    text = node.queryText().getText(0, -1)
+                except Exception:
+                    text = None
+            line = ""
+            if text and text.replace(EMBED, "").strip():
+                line = re.sub(r"[ \t]+", " ", _expand(node, text)).strip()
+            elif not text and role in NAMED:
+                try:
+                    name = (node.name or "").strip()
+                    leaf = node.childCount == 0
+                except Exception:
+                    name, leaf = "", False
+                if name and (leaf or role in ("image", "heading", "link")):
+                    line = f"[image: {name}]" if role == "image" else name
+            if line:
+                if role == "heading" and not line.startswith("# "):
+                    line = "# " + line
+                elif role in FIELDS:
+                    line = f"[{(node.name or 'field').strip()}: {line}]"
+                if line != last:
+                    out.append(line)
+                    size += len(line) + 1
+                    last = line
+                continue   # its children are inside the text already
+            try:
+                kids = [node.getChildAtIndex(i) for i in range(min(node.childCount, 400))]
+            except Exception:
+                continue
+            stack.extend(c for c in reversed(kids) if c is not None)
+            if not stack and pages and not out:
+                stack, pages, anywhere = [frame], [], False   # the page gave nothing: the whole window
+        return "\n".join(out)[:limit]
+
+
 def describe(elems: list[Elem], to_image=None, limit: int = 150) -> str:
     lines = []
     for e in elems[:limit]:

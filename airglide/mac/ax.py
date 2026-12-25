@@ -179,3 +179,38 @@ def press(e) -> bool:
 
 def focus(e) -> bool:
     return set_attr(e.acc, "AXFocused", True)
+
+
+TEXT_ROLES = {"AXStaticText", "AXHeading", "AXTextArea", "AXTextField", "AXLink", "AXCell", "AXButton"}
+
+
+def text_of(win: dict, limit: int = 12000, budget: float = 4.0) -> str:
+    """The readable text of a window, in reading order (depth first), one piece per line."""
+    pid = win.get("pid")
+    if not pid:
+        return ""
+    wake(pid)
+    root = _window_for(app_element(pid), win)
+    if root is None:
+        return ""
+    out, size, stack, end, n = [], 0, [root], time.time() + budget, 0
+    last = None
+    while stack and n < MAX_NODES * 2 and time.time() < end and size < limit:
+        el = stack.pop()
+        n += 1
+        role = str(attr(el, "AXRole") or "")
+        if role in SKIP_SUBTREE:
+            continue
+        if role in TEXT_ROLES:
+            v = attr(el, "AXValue")
+            text = v.strip() if isinstance(v, str) and v.strip() else _name(el, role)
+            if text and text != last:
+                line = ("# " + text) if role == "AXHeading" else ("[" + text + "]") if role == "AXButton" else text
+                out.append(line)
+                size += len(line) + 1
+                last = text
+            if role in ("AXStaticText", "AXTextArea", "AXTextField"):
+                continue   # their children repeat the same text
+        kids = list(attr(el, "AXChildren") or [])[:400]
+        stack.extend(reversed(kids))
+    return "\n".join(out)[:limit]

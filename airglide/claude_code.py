@@ -37,7 +37,14 @@ def _for_code(text: str) -> str:
          "When you already know the next few actions, do them in one call with steps. To see the result "
          "of an action, pass screenshot_after to it instead of calling screenshot separately.")
 
-MAX_SHOTS = 15   # screenshots in one conversation before the next request starts fresh
+# Two levels: quick requests think little; tasks with a goal think more and keep their
+# conversation much longer (Claude Code compacts it by itself), so "continue" carries on.
+LEVELS = {
+    "quick": {"idle": SESSION_IDLE, "shots": 40},
+    "deep": {"idle": 45 * 60, "shots": 0},     # 0: no limit
+}
+THINKING = ["--thinking=adaptive", "--thinking-display=summarized"]   # summaries of its thinking, for the person
+RESULT_KEEP = {"t3_wait": 8000, "t3_read": 8000, "read_text": 1500, "laptop_context": 1500, "clipboard": 600}
 
 STATUS_FOR_TOOL = {
     "screenshot": "Гледам екрана…", "zoom": "Гледам отблизо…", "click": "Кликвам…", "type_text": "Пиша…",
@@ -47,6 +54,8 @@ STATUS_FOR_TOOL = {
     "t3_send": "Пращам към T3 Code…", "open_url": "Отварям в Zen…",
     "wait_until_done_speaking": "Чакам да довършиш…", "t3_wait": "Чакам T3 Code…",
     "find_elements": "Чета бутоните…", "click_element": "Натискам…", "steps": "Действам…",
+    "read_text": "Чета текста…", "clipboard": "Клипборд…", "t3_read": "Чета чата в T3 Code…",
+    "wait": "Изчаквам…", "confirm_with_user": "Питам те…", "mouse_move": "Местя мишката…",
 }
 
 
@@ -62,9 +71,14 @@ def logged_in() -> bool:
 
 
 class CodeAgent:
-    def __init__(self, settings, target_info):
+    no_thinking_flags = False   # this Claude Code does not know --thinking (an older version)
+
+    def __init__(self, settings, target_info, level: str = "quick"):
         self.settings = settings
         self.target_info = target_info
+        self.level = level if level in LEVELS else "quick"
+        self.on_trace = None     # on_trace(kind, text): its thinking, what it says, each step
+        self.last_request = 0.0  # when this conversation last got a request (for "meanwhile")
         self.cancel = threading.Event()
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
@@ -97,7 +111,9 @@ class CodeAgent:
                "--allowedTools", "mcp__airglide", "--permission-mode", "dontAsk",
                "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
                "--replay-user-messages",
-               "--system-prompt", code_system(self.settings), "--effort", self.settings.effort]
+               "--system-prompt", code_system(self.settings), "--effort", self.effort()]
+        if not CodeAgent.no_thinking_flags:
+            cmd += THINKING
         if self.settings.code_model:
             cmd += ["--model", self.settings.code_model]
         env = {k: v for k, v in os.environ.items()
@@ -132,6 +148,11 @@ class CodeAgent:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
         self.proc = None
+
+    def effort(self) -> str:
+        if self.level == "deep":
+            return getattr(self.settings, "deep_effort", "high") or "high"
+        return self.settings.effort or "low"
 
     def warm(self) -> None:
         """Start the process now so the first request does not wait for it."""
@@ -183,31 +204,48 @@ class CodeAgent:
         if not claude_path():
             return "Не намирам Claude Code (командата claude). Инсталирай го или избери API ключ в Настройки."
         self.cancel.clear()
-        with self.lock:
-            stale = time.time() - self.last_used > SESSION_IDLE and self.last_used > 0
-            if self.proc is not None and (stale or self.shots >= MAX_SHOTS):
-                self._kill()   # start a fresh conversation
-            if self.proc is None or self.proc.poll() is not None:
-                self._spawn()
-            proc, gen = self.proc, self.gen
-            with self.turn_lock:
-                try:
-                    self._write(proc, f"{request_context(self.target_info(), self.fresh)}\n{request}")
-                except (BrokenPipeError, OSError):
-                    self._kill()
-                    return "Claude Code спря неочаквано. Опитай пак."
-                self.in_turn, self.sent, self.taken = True, 1, 0
-                self.fresh = False
-                self.actions = []
-        try:
-            return self._read(gen, status, on_answer)
-        finally:
-            with self.turn_lock:
-                self.in_turn = False
+        lv = LEVELS[self.level]
+        for attempt in range(2):
+            with self.lock:
+                stale = time.time() - self.last_used > lv["idle"] and self.last_used > 0
+                if self.proc is not None and (stale or (lv["shots"] and self.shots >= lv["shots"])):
+                    self._kill()   # start a fresh conversation
+                if self.proc is None or self.proc.poll() is not None:
+                    self._spawn()
+                proc, gen = self.proc, self.gen
+                with self.turn_lock:
+                    try:
+                        ctx = request_context(self.target_info(), self.fresh,
+                                              since=0.0 if self.fresh else self.last_request)
+                        self._write(proc, f"{ctx}\n{request}")
+                    except (BrokenPipeError, OSError):
+                        self._kill()
+                        return "Claude Code спря неочаквано. Опитай пак."
+                    self.in_turn, self.sent, self.taken = True, 1, 0
+                    self.fresh = False
+                    self.actions = []
+                    self.last_request = time.time()
+            try:
+                answer = self._read(gen, status, on_answer)
+            finally:
+                with self.turn_lock:
+                    self.in_turn = False
+            if answer is not _RETRY_PLAIN:
+                return answer
+            CodeAgent.no_thinking_flags = True   # an older Claude Code: once more without them
+        return "Claude Code спря неочаквано. Опитай пак."
+
+    def _trace(self, kind: str, text: str) -> None:
+        if self.on_trace and text:
+            try:
+                self.on_trace(kind, text)
+            except Exception:
+                pass
 
     def _read(self, gen: int, status, on_answer) -> str:
         status("Мисля…")
         texts: list[str] = []
+        tools: dict[str, str] = {}   # tool_use id -> tool name, to label the results
         while True:
             if self.cancel.is_set():
                 # Stopping mid-task: end this process; a fresh one starts in the background.
@@ -227,6 +265,8 @@ class CodeAgent:
                     self._kill()
                 err = " ".join(self.stderr_tail)[-300:]
                 low = err.lower()
+                if "--thinking" in low and ("unknown" in low or "error" in low) and not CodeAgent.no_thinking_flags:
+                    return _RETRY_PLAIN
                 if "login" in low or "auth" in low:
                     return "Claude Code не е логнат. Пусни `claude` в терминал и влез с акаунта си."
                 return f"Claude Code спря неочаквано. {err}".strip()
@@ -237,18 +277,27 @@ class CodeAgent:
             kind = ev.get("type")
             if kind == "user" and ev.get("isReplay"):
                 self.taken += 1
+            elif kind == "user":
+                for block in (ev.get("message") or {}).get("content") or []:
+                    if isinstance(block, dict) and block.get("type") == "tool_result":
+                        self._trace_result(tools.get(block.get("tool_use_id"), ""), block)
             elif kind == "assistant":
                 for block in (ev.get("message") or {}).get("content") or []:
-                    if block.get("type") == "text" and block.get("text", "").strip():
+                    if block.get("type") == "thinking" and (block.get("thinking") or "").strip():
+                        self._trace("think", block["thinking"].strip())
+                    elif block.get("type") == "text" and block.get("text", "").strip():
                         texts.append(block["text"].strip())
-                        status(block["text"].strip()[:140])
+                        self._trace("say", block["text"].strip())
+                        status(block["text"].strip()[:400])
                     elif block.get("type") == "tool_use":
                         short = block.get("name", "").split("__")[-1]
-                        from .history import brief
+                        tools[block.get("id", "")] = short
+                        from .history import brief, describe
                         if (b := brief(short, block.get("input") or {})):
                             self.actions.append(b)
                         if short == "screenshot":
                             self.shots += 1
+                        self._trace("tool", describe(short, block.get("input") or {}))
                         status(STATUS_FOR_TOOL.get(short, "Работя…"))
             elif kind == "result":
                 self.last_used = time.time()
@@ -271,3 +320,20 @@ class CodeAgent:
                 if error == "error_max_turns":
                     return "Спрях — стъпките свършиха. Кажи ми, ако да продължа."
                 return f"Claude Code върна грешка: {error[:200]}"
+
+    def _trace_result(self, tool: str, block: dict) -> None:
+        """What a tool gave back, in short: errors always; the text of reading tools (T3 Code's
+        answers in full, for the history)."""
+        content = block.get("content")
+        if isinstance(content, list):
+            text = "\n".join(c.get("text", "") for c in content if isinstance(c, dict) and c.get("type") == "text")
+        else:
+            text = str(content or "")
+        text = text.strip()
+        if block.get("is_error"):
+            self._trace("error", f"{tool}: {text[:500]}" if tool else text[:500])
+        elif tool in RESULT_KEEP and text:
+            self._trace("result", f"{tool}: {text[:RESULT_KEEP[tool]]}")
+
+
+_RETRY_PLAIN = object()   # _read: the process did not take the thinking flags

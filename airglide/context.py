@@ -103,6 +103,39 @@ def git_state(path: str) -> str:
     return f"branch {branch}, {changed} changed files, last commit: {last}"
 
 
+T3_APPS = ("t3code", "t3 code", "com.t3tools")
+
+
+def t3_window_title(windows: list[dict] | None = None) -> str:
+    """The title of the T3 Code window: "<project> / <thread title>" ('' if it is not open)."""
+    if windows is None:
+        try:
+            from . import kwin
+            windows = kwin.windows()
+        except Exception:
+            return ""
+    for w in windows:
+        if any(a in (w.get("app") or "").lower() for a in T3_APPS):
+            return w.get("title") or ""
+    return ""
+
+
+def t3_current(windows: list[dict] | None = None) -> dict | None:
+    """The thread open in the T3 Code window now: what "this chat" means."""
+    title = t3_window_title(windows)
+    if " / " not in title:
+        return None
+    project, thread = title.split(" / ", 1)
+    want = thread.strip().lower()
+    try:
+        threads = t3_threads(limit=40, within_days=60)
+    except sqlite3.Error:
+        return None
+    same = [t for t in threads if t["title"].strip().lower() == want]
+    in_project = [t for t in same if (t["project"] or "No project").lower() == project.strip().lower()]
+    return (in_project or same or [None])[0]
+
+
 def snapshot(windows: list[dict] | None = None) -> str:
     """A compact text picture of the laptop: about 1-2k characters."""
     lines = []
@@ -114,6 +147,10 @@ def snapshot(windows: list[dict] | None = None) -> str:
         projects = t3_projects()
     except sqlite3.Error:
         threads, projects = [], []
+    cur = t3_current(windows) if windows is not None else None
+    if cur:
+        lines.append(f"Open in T3 Code now (\"this chat\"): «{cur['title']}» in {cur['project'] or '?'}, "
+                     f"{cur['status'] or 'idle'} [id {cur['id']}] — pass thread 'current' for it.")
     if projects:
         lines.append("T3 Code projects (coding agent app): " + "; ".join(
             f"{p['title']} ({p['path']}" + (f", {g}" if (g := git_state(p["path"])) else "") + ")"
@@ -168,15 +205,45 @@ def t3_show(thread_id: str, messages: int = 12) -> dict:
     return json.loads(r.stdout)
 
 
+CURRENT = {"", "current", "this", "open", "this chat", "the open one", "текущия", "текущата", "този",
+           "тази", "отворения", "отворената", "този чат"}
+
+
 def _resolve_thread(ref: str) -> tuple[str, str]:
+    """A thread id and title from an id, a title, or 'current' (the one open in T3 Code)."""
     ref = (ref or "").strip()
     m = UUID.search(ref.lower())
     if m:
         return m.group(0), ""
+    if ref.lower() in CURRENT:
+        cur = t3_current()
+        if not cur:
+            raise RuntimeError("No thread is open in the T3 Code window now; name the thread "
+                               "(laptop_context lists them).")
+        return cur["id"], cur["title"]
     t = _find_thread(ref)
     if not t:
         raise RuntimeError(f"No recent T3 Code thread matches {ref!r}")
     return t["id"], t["title"]
+
+
+def t3_read(ref: str, messages: int = 12) -> str:
+    """A thread's state and its latest messages, as text for the model."""
+    tid, title = _resolve_thread(ref)
+    d = t3_show(tid, max(1, min(int(messages or 12), 40)))
+    th = d.get("thread") or {}
+    title = th.get("title") or title or tid[-8:]
+    status = th.get("status") or "idle"
+    if th.get("pendingRequestCount"):
+        status += ", waiting for the person's answer or approval"
+    out = [f"T3 Code thread «{title}» (id {tid}), status: {status}."]
+    for m in d.get("messages") or []:
+        text = (m.get("text") or "").strip()
+        if text:
+            who = "Agent" if m.get("role") == "assistant" else "Person"
+            out.append(f"--- {who}:\n{text[-6000:]}")
+    text = "\n".join(out)
+    return text if len(text) <= 24000 else "…" + text[-24000:]
 
 
 def _latest_run(thread_id: str) -> str | None:
@@ -205,7 +272,7 @@ def t3_open(ref: str) -> str:
     return th.get("title") or tid[-8:]
 
 
-def t3_wait(ref: str, timeout: float = 1200, poll: float = 4.0, should_stop=None, on_wait=None) -> str:
+def t3_wait(ref: str, timeout: float = 3600, poll: float = 4.0, should_stop=None, on_wait=None) -> str:
     """Wait until a thread has finished the work Airglide gave it; return the agent's answer.
 
     Done = not running, no active run, and (if Airglide sent it something) a newer run than the
@@ -243,7 +310,7 @@ def t3_wait(ref: str, timeout: float = 1200, poll: float = 4.0, should_stop=None
             return (f"T3 Code thread «{title}» (id {tid}) is still working after {int(timeout / 60)} min. "
                     "Call t3_wait again to keep waiting.")
         if on_wait:
-            on_wait(title, time.time() - began)
+            on_wait(title, time.time() - began, msgs[-1]["text"] if msgs and running else "")
         time.sleep(poll)
 
 
@@ -267,16 +334,30 @@ def t3_start(project: str, message: str) -> str:
     return f"Started a T3 Code thread in {p['title']}: {r.stdout.strip()[:200]}"
 
 
+_recent_sends: dict[tuple[str, str], float] = {}
+RESEND_AFTER = 600   # the same message to the same thread again within this many seconds is a slip
+
+
+def _norm_message(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
 def t3_send(thread: str, message: str) -> str:
     """Send a message to an existing T3 Code thread (queued if it is busy)."""
     if not T3_CLI.exists():
         raise RuntimeError("T3 Code's t3 command is not installed")
     tid, title = _resolve_thread(thread)
+    key = (tid, _norm_message(message))
+    when = _recent_sends.get(key)
+    if when and time.time() - when < RESEND_AFTER:
+        return (f"Not sent again: this exact message went to «{title or tid[-8:]}» {int(time.time() - when)} s ago. "
+                "Call t3_wait (or t3_read) with this thread to get the answer.")
     before = _latest_run(tid)
     r = subprocess.run([str(T3_CLI), "thread", "send", tid, "-"], input=message, capture_output=True,
                        text=True, timeout=60)
     if r.returncode != 0:
         raise RuntimeError((r.stderr or r.stdout).strip()[:300] or "t3 failed")
     _sent[tid] = before
+    _recent_sends[key] = time.time()
     return (f"Sent to T3 Code thread «{title or tid[-8:]}» (id {tid}). "
             "If the rest of the task needs its answer, call t3_wait with this id.")

@@ -29,6 +29,8 @@ How to work:
 - T3 Code is where they talk to you from, so it is usually in front. Don't type, paste, press keys or click there by accident when the task is for another app. When they explicitly ask for something in T3 Code (open a thread, look at or change something there), do it: first switch_to_app 'T3 Code' (or pass window 'T3 Code'); after that keys and clicks may go there for the rest of the request. To hand a task to the agent ("направи тази задача и я прати на агента"), use t3_start_task / t3_send.
 - When handing work to T3 Code is one step of a bigger request, don't stop after sending: call t3_wait on that thread, read the agent's answer, and carry on with the remaining steps yourself (for example upload the files it made in Zen). Only stop early if t3_wait says the agent needs the person's input; then say what it asks.
 - Be quick: every extra step makes the person wait. Prefer open_url, open_app, switch_to_app and keyboard shortcuts over hunting with the mouse. To press a button, link, tab, menu item or checkbox, use click_element with its visible name: no screenshot needed. find_elements lists what a window shows by name. Take a screenshot when you need to see the screen (click_element found nothing, or something visual must be read or checked), and click by position then. Check a result only when it matters and the tool result doesn't already tell you.
+- To read what is on screen (a page, a chat answer, an email, a document), use read_text: it returns the text itself, whole_page also gets the parts scrolled out of view, so there is no need to scroll and screenshot to read. To read a T3 Code thread, use t3_read. Screenshots are for layout, pictures and where things are.
+- "This chat" / "тук" while T3 Code is in front means the thread open in its window: pass thread 'current' to t3_read, t3_send and t3_wait.
 - Requests that are just questions (facts, maths, writing help) need no screenshot; answer directly.
 - The small dark bar titled Airglide near the bottom of a screen is you. Never click or type into it.
 - Typing goes through the clipboard, so any language and symbols work.
@@ -43,13 +45,14 @@ Spoken requests arrive while the person is still talking, one phrase at a time:
 - A message starting with [speaking] is the start of a dictation and more may follow; [more] continues it, possibly while you are already working. Read all the pieces together as one request.
 - Start as soon as the intent is clear; don't wait for the end. If the words so far are an unfinished thought (for example just "open" or "and then"), do nothing and reply exactly WAITING.
 - A later piece can add to, correct or cancel what you are doing ("no, the other one", "and also…"); follow the latest wish. [done speaking] means no more pieces will come: finish whatever is still clear.
+- After [done speaking], never reply WAITING and never just say it was unclear. If they only explained context or thinking, with no action asked for, say in a sentence or two what you understood and what you suggest doing next, and ask. If you did part of it, say what you did.
 
 Bigger tasks and goals:
 - When a request has a goal (several steps, "make it work", "get it uploaded"), keep going until the goal is met. If a step fails, work out why and try another way (another menu, a search, a different tool, waiting for something to load); don't stop at the first error and don't hand the problem back unless you really can't go on without the person.
 - Stop early only when you genuinely need them: a login or code, a payment, a decision only they can make, or something they must do physically.
 - After you have done things on the desktop, end your final reply with [DONE] when the whole request is finished, or [NEED_INPUT] when you need the person (say what you need). If you end without either, you will be asked to continue.
 
-Your final reply appears in a small bubble and may be read aloud: one to three short sentences, plain text, no markdown or lists, in the language of the request."""
+Your final reply appears in the bar, stays there until they close it, and is kept in the history: plain text, no markdown. Usually one to three short sentences; when they asked you to read, find, check or sum something up, give what they need to know (up to about eight sentences). Reply in Bulgarian, unless the request was in English only."""
 
 ASK_FIRST = '- Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.\n'
 NO_ASKING = ("- The person has turned confirmations off: do what they ask, including sending, posting, "
@@ -102,7 +105,7 @@ CUSTOM_TOOLS = [
     },
     {
         "name": "t3_wait",
-        "description": "Show a T3 Code thread to the person (it opens in the T3 Code app so they can watch) and wait until it has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 20); if the thread is still working after that, call it again.",
+        "description": "Show a T3 Code thread to the person (it opens in the T3 Code app so they can watch) and wait until it has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 60); if the thread is still working after that, call it again.",
         "input_schema": {"type": "object", "properties": {
             "thread": {"type": "string", "description": "Thread id from t3_start_task / t3_send, or its title"},
             "minutes": {"type": "number", "description": "How long to wait at most, 1-60"}},
@@ -140,6 +143,26 @@ CUSTOM_TOOLS = [
             "required": ["name"], "additionalProperties": False},
     },
     {
+        "name": "read_text",
+        "description": "Read the text a window shows (a web page, chat, email, document, form), in reading order, through the accessibility tree: faster and more exact than reading a screenshot, and it gets long text whole. For a browser it reads the page; whole_page also reads the parts scrolled out of view. Without window: the app the person works in.",
+        "input_schema": {"type": "object", "properties": {
+            "window": {"type": "string"}, "whole_page": {"type": "boolean"}, "max_chars": {"type": "integer"}},
+            "required": [], "additionalProperties": False},
+    },
+    {
+        "name": "clipboard",
+        "description": "Read the clipboard, or with text put that text on it.",
+        "input_schema": {"type": "object", "properties": {"text": {"type": "string"}},
+                         "required": [], "additionalProperties": False},
+    },
+    {
+        "name": "t3_read",
+        "description": "Read a T3 Code thread directly: its status and latest messages, without opening or scrolling its window. thread 'current' = the one open in the T3 Code window now.",
+        "input_schema": {"type": "object", "properties": {
+            "thread": {"type": "string"}, "messages": {"type": "integer"}},
+            "required": ["thread"], "additionalProperties": False},
+    },
+    {
         "name": "list_windows",
         "description": "List open windows (app, title, whether active, position in screenshot pixels), topmost first.",
         "input_schema": {"type": "object", "properties": {}, "additionalProperties": False},
@@ -167,8 +190,9 @@ TOOLS = [{"type": "computer_toolset_20260801"},
          *[dict(t, description=fit(t["description"])) for t in CUSTOM_TOOLS]]
 
 
-def request_context(target: dict | None, fresh: bool = False) -> str:
-    """The line before each request; a new conversation also gets the recent history."""
+def request_context(target: dict | None, fresh: bool = False, since: float = 0.0) -> str:
+    """The line before each request; a new conversation also gets the recent history, and one
+    that sat idle while the other conversation (quick / deep) worked gets what happened meanwhile."""
     context = f"[{dt.datetime.now():%A %d %B %Y, %H:%M}"
     if target:
         context += f"; app they last worked in: {target.get('app')} — \"{target.get('title', '')[:80]}\""
@@ -178,6 +202,11 @@ def request_context(target: dict | None, fresh: bool = False) -> str:
         past = history.summary()
         if past:
             context = f"Earlier (recent requests, oldest first):\n{past}\n\n{context}"
+    elif since:
+        from . import history
+        meanwhile = history.since(since)
+        if meanwhile:
+            context = f"Meanwhile (requests handled outside this conversation):\n{meanwhile}\n\n{context}"
     return context
 
 

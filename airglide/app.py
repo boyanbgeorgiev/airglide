@@ -15,14 +15,15 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QGuiApplication, QIcon, QLinearGradient,
                            QPainter, QPainterPath, QPen, QPixmap)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                               QSystemTrayIcon, QToolButton, QVBoxLayout, QWidget)
+                               QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                               QListWidgetItem, QMenu, QMessageBox, QPlainTextEdit, QProgressBar,
+                               QPushButton, QScrollArea, QSizePolicy, QSplitter, QSystemTrayIcon,
+                               QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
 from . import commands, config, context, desktop, history, kwin, plat
 from .inputdev import VirtualInput
-from .speech import (CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker, engine_label,
-                     record_phrase)
+from .speech import (LONG_PAUSE, CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker,
+                     engine_label, record_phrase, sounds_unfinished)
 
 BAR_CAPTION = "Airglide"
 POINTER_CAPTION = "Airglide pointer"
@@ -41,7 +42,15 @@ TOGGLE_KEY = plat.TOGGLE_KEY
 WAITING = "WAITING"
 DONE_TAG, NEED_TAG = "[DONE]", "[NEED_INPUT]"
 QUICK_FIRST = 0.35   # a short first phrase is cut after this much quiet (not 0.7 s): plain commands run sooner
-MAX_NUDGES = 3      # times a task that stopped short of its goal is sent on its way again
+MAX_NUDGES = {"quick": 3, "deep": 8}   # times a task that stopped short of its goal is sent on its way again
+DEEP_STICKY = 600    # s: after a deep task, follow-ups stay with it (same conversation, same care)
+DETAIL_LINES = 8     # steps shown live in the bar under "▾ детайли"
+# A request with a goal, not a quick command: these go to the deep (more thinking) conversation.
+DEEP_WORDS = re.compile(
+    r"(?i)(?<!\w)(продълж\w*|довърш\w*|докрай|не спирай|направи|попълни|качи|публикувай|настрой|оправи|"
+    r"провери|намери|сравни|организирай|подготви|напиши|създай|задача\w*|всичко|целия|цялото|прочети|"
+    r"обясни|анализирай|t3|т3|агент\w*|keep going|continue|finish|set up|fill|upload|publish|create|"
+    r"write|check|fix|find|organi[sz]e|task|everything|read|explain|analy[sz]e)(?!\w)")
 CONTINUE = ("[continue] You stopped without [DONE] or [NEED_INPUT], so the goal may not be met yet. Check "
             "where things stand (take a screenshot if needed) and keep working towards the goal: if something "
             "failed, try another way. End with [DONE] when it is finished, or [NEED_INPUT] if you really need "
@@ -50,6 +59,19 @@ CONTINUE = ("[continue] You stopped without [DONE] or [NEED_INPUT], so the goal 
 
 class NeedModel(Exception):
     """A command that looked local turned out to need the model (e.g. a button with no name)."""
+
+
+def is_waiting(text: str) -> bool:
+    """The model's "the thought is not finished yet": WAITING alone, or as its last line."""
+    lines = [ln.strip().strip(".…").upper() for ln in (text or "").strip().splitlines() if ln.strip()]
+    return bool(lines) and lines[-1] == WAITING
+
+
+def strip_waiting(text: str) -> str:
+    lines = (text or "").strip().splitlines()
+    while lines and (not lines[-1].strip() or lines[-1].strip().strip(".…").upper() == WAITING):
+        lines.pop()
+    return "\n".join(lines).strip()
 
 
 def strip_tags(text: str) -> str:
@@ -99,6 +121,7 @@ class Bridge(QObject):
     shortcut = Signal(str)
     busy = Signal(bool)
     command = Signal(str)
+    trace = Signal(str, str)     # kind (think / say / tool / result / error), text
 
 
 # --------------------------------------------------------------------------- bar
@@ -111,6 +134,10 @@ class Bar(QWidget):
     answered = Signal(bool)
     dragged = Signal()
     hovered = Signal(bool)
+    escaped = Signal()
+    close_clicked = Signal()
+    history_clicked = Signal()
+    details_clicked = Signal()
 
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
@@ -168,7 +195,7 @@ class Bar(QWidget):
         self.mic.setText("🎤")
         self.mic.setToolTip(f"Говори: пуска и спира микрофона ({TALK_KEY})")
         self.edit = QLineEdit()
-        self.edit.setPlaceholderText("Попитай или кажи какво да направя…  (Esc скрива)")
+        self.edit.setPlaceholderText("Попитай или кажи какво да направя…")
         self.edit.returnPressed.connect(self._submit)
         self.stop = QToolButton()
         self.stop.setText("■")
@@ -177,7 +204,16 @@ class Bar(QWidget):
         self.gear = QToolButton()
         self.gear.setText("⋯")
         self.gear.setToolTip("Меню")
-        for b in (self.mic, self.stop, self.gear):
+        self.details = QToolButton()
+        self.details.setText("▾")
+        self.details.setToolTip("Детайли: какво мисли и прави (покажи / скрий)")
+        self.hist = QToolButton()
+        self.hist.setText("🕘")
+        self.hist.setToolTip("История: какво съм правил, стъпка по стъпка")
+        self.close_btn = QToolButton()
+        self.close_btn.setText("✕")
+        self.close_btn.setToolTip("Скрий лентата (работата продължава)")
+        for b in (self.mic, self.stop, self.details, self.hist, self.close_btn, self.gear):
             b.setCursor(Qt.PointingHandCursor)
             b.setFixedSize(28, 28)
             b.setStyleSheet("QToolButton{background:rgba(43,46,59,200);color:#dfe4ff;border:none;"
@@ -187,12 +223,18 @@ class Bar(QWidget):
         self.mic.clicked.connect(self.mic_clicked)
         self.stop.clicked.connect(self.stop_clicked)
         self.gear.clicked.connect(self.menu_clicked)
+        self.details.clicked.connect(self.details_clicked)
+        self.hist.clicked.connect(self.history_clicked)
+        self.close_btn.clicked.connect(self.close_clicked)
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
         row.addWidget(self.mic)
         row.addWidget(self.edit, 1)
         row.addWidget(self.stop)
+        row.addWidget(self.details)
+        row.addWidget(self.hist)
+        row.addWidget(self.close_btn)
         row.addWidget(self.gear)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 7, 12, 7)
@@ -225,10 +267,7 @@ class Bar(QWidget):
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape:
-            if self.busy or self.listening:
-                self.stop_clicked.emit()
-            else:
-                self.hide()
+            self.escaped.emit()   # hides (and drops a dictation); work goes on — ■ stops it
             return
         super().keyPressEvent(e)
 
@@ -398,6 +437,130 @@ class Pointer(QWidget):
                        fm.elidedText(self.label, Qt.ElideRight, int(tw - 16)))
 
 
+# --------------------------------------------------------------------------- history
+
+STEP_STYLE = {"think": ("💭", "#8f97bd"), "say": ("💬", "#dfe4ff"), "tool": ("•", "#b9c2e8"),
+              "result": ("↳", "#8fd1b0"), "error": ("⚠", "#ffb86b")}
+
+
+def _esc(text: str) -> str:
+    import html as _html
+    return _html.escape(text or "").replace("\n", "<br>")
+
+
+class HistoryWindow(QWidget):
+    """Every request: when, what they said, each step (its thinking, actions, T3 Code's answers)
+    and the whole answer. Searchable; an answer can be copied and a request asked again."""
+
+    def __init__(self, repeat):
+        super().__init__(None, Qt.Window)
+        self.setWindowTitle("Airglide — история")
+        self.resize(1000, 680)
+        self.repeat = repeat
+        self.items: list[dict] = []
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Търси в историята…")
+        self.search.textChanged.connect(self._fill)
+        self.list = QListWidget()
+        self.list.currentRowChanged.connect(self._show)
+        self.view = QTextBrowser()
+        self.view.setOpenExternalLinks(True)
+        self.view.setStyleSheet("QTextBrowser{background:#161821;color:#e6e9f7;border:none;padding:8px;font-size:13px}")
+        split = QSplitter()
+        split.addWidget(self.list)
+        split.addWidget(self.view)
+        split.setSizes([330, 670])
+        copy = QPushButton("Копирай отговора")
+        copy.clicked.connect(self._copy)
+        again = QPushButton("Попитай пак")
+        again.clicked.connect(self._again)
+        refresh = QPushButton("Обнови")
+        refresh.clicked.connect(self.reload)
+        row = QHBoxLayout()
+        row.addWidget(self.search, 1)
+        row.addWidget(refresh)
+        row.addWidget(copy)
+        row.addWidget(again)
+        lay = QVBoxLayout(self)
+        lay.addLayout(row)
+        lay.addWidget(split, 1)
+        self.reload()
+
+    def reload(self):
+        keep = self._current()
+        self.items = list(reversed(history.entries()))   # newest first
+        self._fill(select=keep)
+
+    def _matches(self, e: dict, q: str) -> bool:
+        if not q:
+            return True
+        blob = " ".join([e.get("ask", ""), e.get("reply", "")] + [st.get("text", "") for st in e.get("steps") or []])
+        return q in blob.lower()
+
+    def _fill(self, *_, select: dict | None = None):
+        q = self.search.text().strip().lower()
+        self.list.blockSignals(True)
+        self.list.clear()
+        self.shown = [e for e in self.items if self._matches(e, q)]
+        for e in self.shown:
+            when = time.strftime("%d.%m %H:%M", time.localtime(e.get("t", 0)))
+            mark = "🧠 " if e.get("level") == "deep" else ""
+            item = QListWidgetItem(f"{when}  {mark}{' '.join(e.get('ask', '').split())[:90]}")
+            item.setToolTip(e.get("ask", "")[:500])
+            self.list.addItem(item)
+        self.list.blockSignals(False)
+        row = self.shown.index(select) if select in self.shown else 0
+        if self.shown:
+            self.list.setCurrentRow(row)
+            self._show(row)
+        else:
+            self.view.setHtml("<p style='color:#8d93ad'>Няма нищо.</p>")
+
+    def _current(self) -> dict | None:
+        row = self.list.currentRow() if hasattr(self, "shown") else -1
+        return self.shown[row] if 0 <= row < len(getattr(self, "shown", [])) else None
+
+    def _show(self, row: int):
+        if not (0 <= row < len(self.shown)):
+            return
+        e = self.shown[row]
+        when = time.strftime("%A %d.%m.%Y %H:%M:%S", time.localtime(e.get("t", 0)))
+        meta = [when]
+        if e.get("level"):
+            meta.append("дълбоко мислене" if e["level"] == "deep" else "бързо")
+        if e.get("secs"):
+            meta.append(f"{e['secs']:.0f} s")
+        if e.get("app"):
+            meta.append(e["app"])
+        parts = [f"<p style='color:#8d93ad;font-size:12px'>{_esc(' · '.join(meta))}</p>",
+                 f"<p><b style='color:#ffd0d6'>Ти:</b> {_esc(e.get('ask', ''))}</p>"]
+        steps = e.get("steps") or []
+        if steps:
+            parts.append("<p style='color:#8d93ad;margin-top:10px'>Стъпки:</p>")
+            for st in steps:
+                icon, color = STEP_STYLE.get(st.get("k"), ("•", "#b9c2e8"))
+                text = st.get("text", "")
+                if st.get("k") in ("result", "think") and len(text) > 300:
+                    body = f"<div style='color:{color};font-size:12px;white-space:pre-wrap;margin-left:18px'>{_esc(text)}</div>"
+                    parts.append(f"<div style='color:{color};margin:4px 0'>{icon} {_esc(text[:90])}…</div>{body}")
+                else:
+                    parts.append(f"<div style='color:{color};margin:3px 0'>{icon} {_esc(text)}</div>")
+        elif e.get("did"):
+            parts.append("<p style='color:#8d93ad'>Направено: " + _esc(", ".join(e["did"])) + "</p>")
+        parts.append(f"<p style='margin-top:12px'><b style='color:#9fb4ff'>Airglide:</b> {_esc(e.get('reply', ''))}</p>")
+        self.view.setHtml("".join(parts))
+
+    def _copy(self):
+        e = self._current()
+        if e:
+            QGuiApplication.clipboard().setText(e.get("reply", ""))
+
+    def _again(self):
+        e = self._current()
+        if e and e.get("ask"):
+            self.repeat(e["ask"])
+
+
 def _safe(fn, *a, **k):
     try:
         return fn(*a, **k)
@@ -443,10 +606,20 @@ class SettingsDialog(QDialog):
         self.model.addItems(["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"])
         self.model.setCurrentText(settings.model)
         form.addRow("Модел (API ключ)", self.model)
+        self.think = QComboBox()
+        for label, v in (("автоматично: бързо за кратки команди, задълбочено за задачи", "auto"),
+                         ("винаги бързо", "quick"), ("винаги задълбочено", "deep")):
+            self.think.addItem(label, v)
+        self.think.setCurrentIndex(max(0, self.think.findData(settings.think_mode)))
+        form.addRow("Мислене", self.think)
         self.effort = QComboBox()
         self.effort.addItems(["low", "medium", "high"])
         self.effort.setCurrentText(settings.effort)
-        form.addRow("Усилие (по-ниско = по-бързо)", self.effort)
+        form.addRow("Усилие: бързо ниво", self.effort)
+        self.deep_effort = QComboBox()
+        self.deep_effort.addItems(["medium", "high", "xhigh", "max"])
+        self.deep_effort.setCurrentText(settings.deep_effort)
+        form.addRow("Усилие: задълбочено ниво", self.deep_effort)
         self.speak = QCheckBox("Отговаряй на глас")
         self.speak.setChecked(settings.speak_replies)
         form.addRow("", self.speak)
@@ -487,13 +660,22 @@ class SettingsDialog(QDialog):
         form.addRow("", self.follow)
         self.silence = QComboBox()
         for label, v in ((f"само ръчно ({TALK_KEY} пуска и спира)", 0.0), ("след 1 s тишина", 1.0),
-                         ("след 1.5 s тишина", 1.5),
-                         ("след 2 s тишина", 2.0),
-                         ("след 3 s тишина", 3.0), ("след 5 s тишина", 5.0)):
+                         ("след 1.5 s тишина", 1.5), ("след 2.5 s тишина (време да помислиш)", 2.5),
+                         ("след 4 s тишина", 4.0), ("след 6 s тишина", 6.0)):
             self.silence.addItem(label, v)
         i = self.silence.findData(float(settings.silence_stop))
-        self.silence.setCurrentIndex(i if i >= 0 else 0)
+        if i < 0:
+            self.silence.addItem(f"след {settings.silence_stop:g} s тишина", float(settings.silence_stop))
+            i = self.silence.count() - 1
+        self.silence.setCurrentIndex(i)
         form.addRow("Спирай записа", self.silence)
+        form.addRow("", QLabel("Недовършено изречение („и…“, „после…“) чака до 5 s."))
+        self.hide_after = QComboBox()
+        for label, v in (("никога — стои, докато не го затвориш", 0.0), ("след 30 s", 30.0),
+                         ("след 1 min", 60.0), ("след 2 min", 120.0)):
+            self.hide_after.addItem(label, v)
+        self.hide_after.setCurrentIndex(max(0, self.hide_after.findData(float(settings.reply_hide or 0))))
+        form.addRow("Скривай отговора", self.hide_after)
         note = QLabel("Абонаментът ползва лимита ти в claude.ai (общ с Claude Code).\n"
                       "API ключът ползва кредитите в console.anthropic.com; пази се в KWallet.\n"
                       f"Клавиши: {TOGGLE_KEY} — лентата, {TALK_KEY} — говори."
@@ -515,6 +697,9 @@ class SettingsDialog(QDialog):
             self.code_model.currentIndex()) else self.code_model.currentText().strip()
         s.model = self.model.currentText().strip() or s.model
         s.effort = self.effort.currentText()
+        s.deep_effort = self.deep_effort.currentText()
+        s.think_mode = self.think.currentData()
+        s.reply_hide = float(self.hide_after.currentData())
         s.speak_replies = self.speak.isChecked()
         s.confirm_risky = self.confirm.isChecked()
         s.whisper_model = self.whisper.currentText()
@@ -743,7 +928,15 @@ class Airglide(QObject):
         self.target: dict | None = None
         self.front: dict | None = None     # the window they were last in, whatever it is
         self.agent = None
-        self.code_agent = None
+        self._agents: dict = {}            # Claude Code conversations: "quick" and "deep"
+        self.req_level: dict[int, str] = {}  # which of them each request went to
+        self.deep_until = 0.0              # follow-ups until then stay in the deep conversation
+        self.need_input = False            # the last answer asked them for something
+        self.details_on = True             # show the steps and thinking live in the bar
+        self.trace_lines: list[tuple] = [] # the steps of the work going on now
+        self.history_win = None
+        self._last_ask = ("", 0.0)         # the last request's words and when: repeats are dropped
+        self.model_used = False            # the latest burst of work went to the model
         self.cancel = threading.Event()
         # Requests. Each dictation or typed line is one request (an id). A worker thread runs
         # them in order from `pending`; pieces of the request being worked on go straight into
@@ -787,6 +980,7 @@ class Airglide(QObject):
         b.shortcut.connect(self._on_shortcut)
         b.command.connect(self._on_shortcut)
         b.busy.connect(self.bar.set_busy)
+        b.trace.connect(self._on_trace)
         self.bar.submitted.connect(self.submit)
         self.bar.mic_clicked.connect(self.talk)
         self.bar.stop_clicked.connect(self.stop)
@@ -794,6 +988,10 @@ class Airglide(QObject):
         self.bar.answered.connect(self._on_answered)
         self.bar.dragged.connect(self._on_dragged)
         self.bar.hovered.connect(self._on_hover)
+        self.bar.escaped.connect(self._on_escape)
+        self.bar.close_clicked.connect(self._close_bar)
+        self.bar.history_clicked.connect(self.open_history)
+        self.bar.details_clicked.connect(self._toggle_details)
 
         self.anim = QTimer(self)
         self.anim.timeout.connect(self.bar.update)
@@ -811,6 +1009,7 @@ class Airglide(QObject):
         self.menu = QMenu()
         for text, fn in ((f"Покажи лентата  ({TOGGLE_KEY})", self.show_bar),
                          (f"Говори  ({TALK_KEY})", self.talk),
+                         ("История…", self.open_history),
                          ("Настрой гласа ми…", self.open_voice_setup),
                          ("Нов разговор (без история)", self.new_conversation),
                          ("Лентата горе в центъра", self.reset_bar_position),
@@ -1008,6 +1207,8 @@ class Airglide(QObject):
             self.show_bar()
         elif action == "quit":
             self.quit()
+        elif action == "history-refresh" and self.history_win is not None:
+            self.history_win.reload()
 
     # ----------------------------------------------------------- voice
     def talk(self):
@@ -1042,7 +1243,7 @@ class Airglide(QObject):
         with self.work_lock:
             self.seq += 1
             self.rec_id = self.seq     # a new request; queued if the model is busy with another
-            self.req_log[self.rec_id] = {"ask": [], "did": [], "reply": ""}
+            self.req_log[self.rec_id] = {"ask": [], "did": [], "reply": "", "t0": time.time()}
         self.heard = []
         self.wrapped = False
         self.live_status = "" if not self.working else self.live_status
@@ -1051,12 +1252,19 @@ class Airglide(QObject):
         listener = self.listener
         silence = self.settings.silence_stop
         give_up = FOLLOW_UP_WAIT if follow_up else 0.0
+        long_pause = min(8.0, max(LONG_PAUSE, silence * 2))
+        rec = self.rec_id
+
+        def unfinished(_text):
+            # The model, reading along, said the thought is not finished yet (WAITING).
+            return self.waiting_id is not None and self.waiting_id == rec
 
         def run():
             try:
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
                                        on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence,
                                        give_up=give_up, quick_first=QUICK_FIRST,
+                                       unfinished=unfinished, long_pause=long_pause,
                                        on_rejected=lambda score: self.bridge.status.emit(
                                            f"↷ пропуснах фраза, която не звучи като твоя глас ({score:.2f})"
                                            " — изключва се в „Настрой гласа ми…“"))
@@ -1094,8 +1302,10 @@ class Airglide(QObject):
             why = self.listener.cloud_error or "няма облачна услуга"
             lines.append((f"⚠ разпознавам локално ({why}) — по-неточно", "#ffb86b"))
         if self.live_status:
-            lines.append(("→ " + self.live_status[:600], "#eef1ff" if not self.live_status.endswith("…")
+            lines.append(("→ " + self.live_status[:1200], "#eef1ff" if not self.live_status.endswith("…")
                           else "#9aa3c7"))
+        if self.details_on and self.trace_lines:
+            lines.extend(self.trace_lines[-DETAIL_LINES:])
         queued = len({e["id"] for e in self.pending if e["id"] != self.cur_id})
         if queued:
             lines.append((f"на опашка: {queued}", "#ffd88a"))
@@ -1111,7 +1321,7 @@ class Airglide(QObject):
             self.tray.setToolTip(f"Airglide — {TOGGLE_KEY}\nГлас: {engine_label(engine)}")
 
     def _on_status(self, text: str):
-        if text.strip().strip(".…").upper() == WAITING:
+        if is_waiting(text):
             return
         text = plat.ui(strip_tags(text)) if text else text   # [DONE] / [NEED_INPUT] are for Airglide, not for them
         if not text:   # just a refresh (a new request started)
@@ -1119,7 +1329,7 @@ class Airglide(QObject):
                 self.live_status = ""
                 self._show_live()
             return
-        if self.voice and (self.bar.listening or self.working):
+        if self.bar.listening or self.working:
             self.live_status = text
             self._show_live()
         else:
@@ -1137,6 +1347,15 @@ class Airglide(QObject):
             self.stop()
             self.bar.set_reply("Спрях.", "#aab3d6")
             self.autohide.start(2000)
+            return
+        last, when = self._last_ask
+        if (self.follow_text and not self.heard and said and said == last and time.time() - when < 120
+                and len(said.split()) >= 4 and commands.parse(text) is None):
+            # The same sentence as the request just answered, heard again by the follow-up microphone:
+            # an echo or the recogniser repeating itself, not a new request. (A short command said
+            # again, like "надолу", is meant.)
+            self.live_status = "↷ пропуснах повторение на предната фраза"
+            self._show_live()
             return
         self.heard.append(text)
         self._phrase_count += 1
@@ -1157,7 +1376,7 @@ class Airglide(QObject):
             return
         joined = " ".join(self.heard)
         if commands.parse(joined) is not None:
-            if not self.listener.mid_phrase:
+            if not self.listener.mid_phrase and not sounds_unfinished(joined):
                 self.finish_talking()
             return
         self.ahead.add(d)
@@ -1175,6 +1394,8 @@ class Airglide(QObject):
         if err and err != self._cloud_warned:
             self._cloud_warned = err
             self.tray.showMessage("Airglide", f"Groq не отговори ({err}) — ползвам локалното разпознаване.")
+        if self.heard:
+            self._last_ask = (commands._clean(" ".join(self.heard)), time.time())
         if d is not None and not self.settings.voice_stream and self.heard and d not in self.ahead:
             self._dispatch(d, "typed", " ".join(self.heard))
         self.ahead.discard(d)
@@ -1200,11 +1421,13 @@ class Airglide(QObject):
     def submit(self, text: str):
         """Typed into the bar."""
         self.voice = False
+        self.heard = []
+        self.live_status = ""
         self.speaker.stop()
         with self.work_lock:
             self.seq += 1
             d = self.seq
-            self.req_log[d] = {"ask": [], "did": [], "reply": ""}
+            self.req_log[d] = {"ask": [], "did": [], "reply": "", "t0": time.time()}
             self.ended.add(d)
         self.bar.set_reply("…" if not self.working else "Добавих го на опашката.", "#aab3d6")
         self._dispatch(d, "typed", text)
@@ -1249,6 +1472,8 @@ class Airglide(QObject):
         self.wrapped = False
         self.cancel.clear()
         self.autohide.stop()
+        self.trace_lines = []
+        self.model_used = False
         if not self.bar.listening:   # while they talk, the red line shows; busy once the mic is off
             self.bar.set_busy(True)
         threading.Thread(target=self._work, daemon=True).start()
@@ -1269,8 +1494,8 @@ class Airglide(QObject):
         self.speaker.stop()
         if self.agent:
             self.agent.cancel.set()
-        if self.code_agent:
-            self.code_agent.stop()
+        for ca in list(self._agents.values()):
+            ca.stop()
         if self.bar.question_box.isVisible():
             self._on_answered(False)
 
@@ -1295,13 +1520,16 @@ class Airglide(QObject):
             except Exception as e:
                 traceback.print_exc()
                 reply = self._explain_error(e)
-            waiting = reply.strip().strip(".…").upper() == WAITING
+            waiting = is_waiting(reply)
             if waiting:
                 self.bridge.status.emit("")   # it stopped working: no "Мисля…" left behind
             with self.work_lock:
                 if waiting:
                     if d in self.done_sent and d in self.ended:
-                        waiting, reply = False, "Не разбрах докрай — кажи го пак."
+                        did = (self.req_log.get(d) or {}).get("did") or []
+                        reply = strip_waiting(reply) or (
+                            "Направих: " + ", ".join(did[-6:]) + "." if did else "Не разбрах докрай — кажи го пак.")
+                        waiting = False
                     else:
                         self.waiting_id = d
                         if d in self.ended:
@@ -1335,10 +1563,14 @@ class Airglide(QObject):
             if d in self.ended:
                 self.req_log.pop(d)
             else:
-                self.req_log[d] = {"ask": [], "did": [], "reply": ""}
+                self.req_log[d] = {"ask": [], "did": [], "reply": "", "t0": time.time()}
         if log["ask"] and log["reply"]:
             app = (self.target or {}).get("app", "")
-            _safe(history.add, " ".join(log["ask"]), log["reply"], log["did"], app)
+            secs = time.time() - log["t0"] if log.get("t0") else 0.0
+            _safe(history.add, " ".join(log["ask"]), log["reply"], log["did"], app,
+                  steps=log.get("steps"), level=self.req_level.get(d, ""), seconds=secs)
+            if self.history_win is not None and self.history_win.isVisible():
+                self.bridge.command.emit("history-refresh")
 
     def _on_done(self, reply: str):
         self.bar.set_busy(False)
@@ -1359,9 +1591,9 @@ class Airglide(QObject):
         reply = "\n".join(a for a in answers if a)
         self.live_status = ""
         follow, self.follow_text = getattr(self, "follow_text", ""), ""
-        if follow and not self.heard:   # the follow-up mic went unused: back to the answer, then away
+        if follow and not self.heard:   # the follow-up mic went unused: back to the answer, which stays
             self.bar.set_reply(follow)
-            self.autohide.start(4000)
+            self._hide_later(follow)
             return
         if self.voice and not reply:
             self.bar.set_reply("Не чух нищо." if not self.heard else "Готово.", "#aab3d6")
@@ -1401,24 +1633,32 @@ class Airglide(QObject):
             else:
                 text = "[more] " + text
         self.started.add(d)
-        reply = self._ask_model(text)
-        agent = self.code_agent if self.settings.effective_backend() == "subscription" else self.agent
+        level = self.req_level.get(d)
+        if level is None:
+            level = self.req_level[d] = self._level_for(d, " ".join(texts))
+            if level == "deep":
+                self.bridge.status.emit("Мисля по-задълбочено…")
+        reply = self._ask_model(text, level)
+        agent = self._agents.get(level) if self.settings.effective_backend() == "subscription" else self.agent
         did = list(getattr(agent, "actions", [])) if agent is not None else []
         # A task that did things but stopped without saying it is finished or needs them: send it
         # on its way again (it may have given up at an error), a few times at most.
         nudges = 0
-        while (did and nudges < MAX_NUDGES and not self.cancel.is_set()
-               and reply.strip().strip(".…").upper() != WAITING
+        while (did and nudges < MAX_NUDGES.get(level, 3) and not self.cancel.is_set()
+               and not is_waiting(reply)
                and DONE_TAG not in reply and NEED_TAG not in reply
                and not any(e["id"] == d for e in self.pending)):   # newer words from them come first
             nudges += 1
             if d in self.req_log:
                 self.req_log[d]["did"] += did
             self.bridge.status.emit("Продължавам към целта…")
-            reply = self._ask_model(CONTINUE)
+            reply = self._ask_model(CONTINUE, level)
             did = list(getattr(agent, "actions", [])) if agent is not None else []
         if d in self.req_log:
             self.req_log[d]["did"] += did
+        if level == "deep":
+            self.deep_until = time.time() + DEEP_STICKY
+        self.need_input = NEED_TAG in reply
         return strip_tags(reply)
 
     def _explain_error(self, e: Exception) -> str:
@@ -1444,16 +1684,14 @@ class Airglide(QObject):
     def _can_open(self, name: str) -> bool:
         return desktop.find_app(name) is not None or desktop.find_window(name) is not None
 
-    def _ask_model(self, text: str) -> str:
+    def _ask_model(self, text: str, level: str = "quick") -> str:
+        self.model_used = True
         if self.settings.effective_backend() == "subscription":
-            from .claude_code import CodeAgent
-            if self.code_agent is None:
-                self.code_agent = CodeAgent(self.settings, lambda: self.target)
-            self.code_agent.settings = self.settings
+            ca = self._code(level)
             def answered(t):
-                if t and t.strip().strip(".…").upper() != WAITING:
+                if t and not is_waiting(t):
                     self.bridge.status.emit(strip_tags(t))
-            return self.code_agent.run(text, self.bridge.status.emit, on_answer=answered)
+            return ca.run(text, self.bridge.status.emit, on_answer=answered)
         key = config.get_api_key()
         if not key:
             loose = commands.parse(text)
@@ -1473,19 +1711,79 @@ class Airglide(QObject):
         return self.agent.run(text)
 
     def _warm_model(self):
-        """Start Claude Code ahead of time so the first request answers quickly."""
+        """Start Claude Code ahead of time (both conversations) so the first request answers quickly."""
         if self.settings.effective_backend() == "subscription":
-            from .claude_code import CodeAgent
-            if self.code_agent is None:
-                self.code_agent = CodeAgent(self.settings, lambda: self.target)
-            threading.Thread(target=self.code_agent.warm, daemon=True).start()
+            levels = {"quick": ["quick"], "deep": ["deep"]}.get(self.settings.think_mode, ["quick", "deep"])
+            for level in levels:
+                threading.Thread(target=self._code(level).warm, daemon=True).start()
+
+    # ----------------------------------------------------------- the two conversations
+    def _code(self, level: str):
+        """The Claude Code conversation for a level, made when first needed."""
+        from .claude_code import CodeAgent
+        ca = self._agents.get(level)
+        if ca is None:
+            ca = self._agents[level] = CodeAgent(self.settings, lambda: self.target, level)
+            ca.on_trace = self._trace_from_worker
+        ca.settings = self.settings
+        return ca
+
+    def _close_agents(self):
+        for ca in list(self._agents.values()):
+            ca.close()
+        self._agents.clear()
+
+    @property
+    def code_agent(self):
+        """The conversation the request being worked on went to (None before it started)."""
+        level = self.req_level.get(self.cur_id) if self.cur_id is not None else None
+        return self._agents.get(level) if level else None
+
+    def _level_for(self, d: int, text: str) -> str:
+        """Quick (little thinking) for short commands, deep for anything with a goal, and for
+        follow-ups to a deep task, which keep its conversation."""
+        mode = self.settings.think_mode
+        if mode in ("quick", "deep"):
+            return mode
+        words = len(text.split())
+        if time.time() < self.deep_until and (self.need_input or words <= 8 or DEEP_WORDS.search(text)):
+            return "deep"
+        if words >= 7 or (words >= 2 and DEEP_WORDS.search(text)):
+            return "deep"
+        return "quick"
+
+    def _trace_from_worker(self, kind: str, text: str):
+        """A step of the work (any thread): kept for the history, shown live in the bar."""
+        d = self.cur_id
+        with self.work_lock:
+            log = self.req_log.get(d) if d is not None else None
+            if log is not None:
+                log.setdefault("steps", []).append({"k": kind, "text": text, "t": round(time.time(), 1)})
+        self.bridge.trace.emit(kind, text)
+
+    def _on_trace(self, kind: str, text: str):
+        icon = {"think": "💭 ", "tool": "• ", "result": "↳ ", "error": "⚠ ", "say": "💬 "}.get(kind, "")
+        color = {"think": "#8f97bd", "tool": "#b9c2e8", "result": "#8fd1b0", "error": "#ffb86b",
+                 "say": "#dfe4ff"}.get(kind, "#b9c2e8")
+        one = " ".join(text.split())
+        limit = 260 if kind in ("think", "say") else 160
+        self.trace_lines.append((icon + (one[:limit] + ("…" if len(one) > limit else "")), color, 12))
+        self.trace_lines = self.trace_lines[-40:]
+        if self.voice and (self.bar.listening or self.working) or self.working:
+            self._show_live()
+
+    def _toggle_details(self):
+        self.details_on = not self.details_on
+        self.bar.details.setText("▾" if self.details_on else "▸")
+        if self.working or self.bar.listening:
+            self._show_live()
 
     def new_conversation(self):
         _safe(history.clear)
         if self.agent:
             self.agent.reset()
-        if self.code_agent:
-            self.code_agent.reset()
+        for ca in list(self._agents.values()):
+            ca.reset()
         self.bar.set_reply("Започваме начисто.", "#aab3d6")
         self.show_bar()
 
@@ -1642,14 +1940,38 @@ class Airglide(QObject):
 
     def _on_reply(self, text: str):
         self.bar.set_busy(False)
-        self.bar.set_reply(text)
+        steps = sum(1 for t in self.trace_lines if t[0].startswith(("• ", "💭")))
+        if steps and self.model_used:
+            self.bar.set_lines([(text, "#eef1ff"),
+                                (f"🕘 {steps} стъпки и мисли — подробно в Историята", "#7d86a8", 11)],
+                               follow_end=False)
+        else:
+            self.bar.set_reply(text)
         self._show_passive()
         if self.settings.speak_replies and not self.bar.listening:
             self.speaker.say(text)
-        if self.voice:   # they may not be looking at the bar: show the answer for a while, then get out of the way
-            self.autohide.start(max(5000, min(30000, len(text) * 70)))
-        else:
-            self.autohide.start(max(8000, min(30000, len(text) * 90)))
+        self._hide_later(text)
+
+    def _hide_later(self, text: str):
+        """An answer stays until they close it (✕, Esc, the toggle key) or start something new,
+        unless they chose to hide answers after a while. A plain command's "done" goes by itself."""
+        self.autohide.stop()
+        hide = float(self.settings.reply_hide or 0)
+        if hide > 0:
+            self.autohide.start(int(max(hide * 1000, len(text) * 60)))
+        elif not self.model_used and len(text) <= 60:
+            self.autohide.start(5000)
+
+    def _on_escape(self):
+        """Esc hides the bar; a dictation going on is dropped. Work goes on (■ stops it)."""
+        if self.bar.listening:
+            self.stop()   # a dictation is dropped whole, with whatever it started
+            return
+        self._close_bar()
+
+    def _close_bar(self):
+        self.autohide.stop()
+        self.bar.hide()
 
     # ----------------------------------------------------------- menu
     def open_settings(self):
@@ -1663,13 +1985,19 @@ class Airglide(QObject):
             self._cloud_warned = ""
             self._load_listener()
             self.agent = None
-            if self.code_agent:
-                self.code_agent.close()
-            self.code_agent = None
+            self._close_agents()
             self._warm_model()
             if where:
                 self.tray.showMessage("Airglide", "Ключът е запазен " + ("в KWallet." if where == "keyring"
                                                                         else "във файл (без KWallet)."))
+
+    def open_history(self):
+        if self.history_win is None:
+            self.history_win = HistoryWindow(lambda text: (self._show_passive(), self.submit(text)))
+        self.history_win.reload()
+        self.history_win.show()
+        self.history_win.raise_()
+        self.history_win.activateWindow()
 
     def open_voice_setup(self):
         if self.bar.listening:
@@ -1723,8 +2051,7 @@ class Airglide(QObject):
 
     def quit(self):
         self.stop()
-        if self.code_agent:
-            self.code_agent.close()
+        self._close_agents()
         self.tray.hide()
         self.vin.close()
         self.app.quit()

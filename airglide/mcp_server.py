@@ -26,13 +26,18 @@ def _obj(props: dict, required: list[str]) -> dict:
 INT = {"type": "integer"}
 LOOK = {"type": "boolean", "description": "Also return a screenshot taken just after, instead of a separate screenshot call."}
 STEP_TOOLS = ["click", "click_element", "key", "type_text", "scroll", "drag", "mouse_move", "open_url",
-              "open_app", "switch_to_app", "wait", "screenshot", "find_elements"]
+              "open_app", "switch_to_app", "wait", "screenshot", "find_elements", "read_text", "clipboard"]
 TOOLS = [
     ("screenshot", "Capture the whole desktop (all screens). All x/y coordinates in other tools are pixels in the latest screenshot.", _obj({}, [])),
     ("zoom", "Look closer: returns a sharper crop of a region of the latest screenshot (corners in screenshot pixels).",
      _obj({"x0": INT, "y0": INT, "x1": INT, "y1": INT}, ["x0", "y0", "x1", "y1"])),
     ("find_elements", "List the buttons, links, tabs, menu items and fields a window shows, by name, from its accessibility tree (fast; no screenshot needed). query narrows it to names like that. Without window: the app the person works in.",
      _obj({"query": {"type": "string"}, "window": {"type": "string", "description": "App name or part of a title, e.g. 'Zen'"}}, [])),
+    ("read_text", "Read the text a window shows (a web page, chat, email, document, form), in reading order, through the accessibility tree: faster and more exact than reading a screenshot, and it gets long text whole. For a browser it reads the page; whole_page also reads the parts scrolled out of view (instead of scrolling to read). Without window: the app the person works in.",
+     _obj({"window": {"type": "string", "description": "App name or part of a title, e.g. 'Zen'"},
+           "whole_page": {"type": "boolean"}, "max_chars": {"type": "integer", "minimum": 500, "maximum": 40000}}, [])),
+    ("clipboard", "Read the clipboard, or with text put that text on it (for the person to paste, or to check what was copied).",
+     _obj({"text": {"type": "string"}}, [])),
     ("click_element", "Press a button, link, tab, menu item or checkbox by its visible name (or focus a field by its label), through the accessibility tree: faster and more exact than a screenshot and click. Fails if nothing has that name; then take a screenshot and click by position.",
      _obj({"name": {"type": "string", "description": "Its visible text or label, e.g. 'Изпрати', 'Compose', 'Save'"},
            "window": {"type": "string", "description": "App name or part of a title; default: the app the person works in"},
@@ -80,11 +85,14 @@ TOOLS = [
     ("t3_start_task", "Hand a task to the T3 Code agent (the person's coding-agent app) as a new thread in one of its projects. Use ONLY when the person explicitly asks to give the task to the agent / T3 Code (e.g. \"направи тази задача и я прати на агента\"); never for browser or desktop tasks, which you do yourself in Zen.",
      _obj({"project": {"type": "string", "description": "T3 Code project name, from laptop_context"},
            "message": {"type": "string", "description": "The task for the coding agent, self-contained"}}, ["project", "message"])),
-    ("t3_wait", "Show a T3 Code thread to the person (it opens in the T3 Code app so they can watch) and wait until it has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 20); if the thread is still working after that, call it again.",
-     _obj({"thread": {"type": "string", "description": "Thread id from t3_start_task / t3_send, or its title"},
+    ("t3_wait", "Show a T3 Code thread to the person (it opens in the T3 Code app so they can watch) and wait until it has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 60) and shows the agent's progress to the person meanwhile; if the thread is still working after that, call it again — never give up on a task the person is waiting for.",
+     _obj({"thread": {"type": "string", "description": "Thread id from t3_start_task / t3_send, its title, or 'current' (open in T3 Code now)"},
            "minutes": {"type": "number", "minimum": 1, "maximum": 60}}, ["thread"])),
+    ("t3_read", "Read a T3 Code thread directly: its status and latest messages (what the agent answered, what it asks), without opening or scrolling its window. thread 'current' = the one open in the T3 Code window now (\"this chat\").",
+     _obj({"thread": {"type": "string", "description": "'current', a thread title or id"},
+           "messages": {"type": "integer", "minimum": 1, "maximum": 40}}, ["thread"])),
     ("t3_send", "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Use ONLY when the person explicitly asks to send something to the agent / that T3 Code thread. Simpler and safer than typing into its window for sending a message.",
-     _obj({"thread": {"type": "string", "description": "Thread title or id from laptop_context"},
+     _obj({"thread": {"type": "string", "description": "Thread title or id from laptop_context, or 'current' (the thread open in T3 Code now)"},
            "message": {"type": "string"}}, ["thread", "message"])),
 ]
 

@@ -56,9 +56,37 @@ BULGARIAN_ANCHOR = ("Това е разговор на български. До�
                     "Ще го направя сега, няма проблем.")
 
 
+# Words a thought does not end on: after them, a pause is someone thinking, not someone done.
+OPEN_ENDS = {
+    "и", "или", "а", "но", "после", "след", "защото", "че", "ако", "когато", "като", "да", "на", "в",
+    "във", "за", "с", "със", "от", "до", "по", "към", "при", "също", "още", "например", "тоест",
+    "значи", "освен", "преди", "докато", "щом", "който", "която", "което", "които", "ще", "искам",
+    "and", "or", "but", "then", "to", "because", "so", "with", "for", "of", "in", "on", "if", "when",
+    "that", "also", "like", "the", "a", "an", "want"}
+LONG_PAUSE = 5.0        # the most quiet allowed in the middle of an unfinished thought
+
+
+def sounds_unfinished(text: str) -> bool:
+    """The words so far stop mid-thought: a trailing comma or dash, or a word like "и", "после"."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    if t[-1] in ",;:-–—…" or t.endswith("..."):
+        return True
+    words = re.findall(r"\w+", t.lower())
+    return bool(words) and words[-1] in OPEN_ENDS
+
+
 def russian_score(text: str) -> int:
     """How Russian a Bulgarian transcript looks (0 = not at all)."""
     return len(re.findall(r"[ыэёЫЭЁ]", text or "")) * 2 + len(RUSSIAN_WORDS.findall(text or ""))
+
+
+def _ask(fn, *a) -> bool:
+    try:
+        return bool(fn(*a))
+    except Exception:
+        return False
 
 
 def _wav(pcm: bytes) -> bytes:
@@ -363,8 +391,12 @@ class Listener:
 
     def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
                max_seconds: float = 3600.0, on_rejected=None, give_up: float = 0.0,
-               quick_first: float = 0.0) -> str:
+               quick_first: float = 0.0, unfinished=None, long_pause: float = LONG_PAUSE) -> str:
         """Record until stop() or silence_stop seconds of quiet after speech (0 = only stop()).
+
+        The quiet that ends it is longer while the last phrase is still being recognised, and
+        when the words so far sound unfinished (sounds_unfinished, or unfinished(text) says so):
+        then up to long_pause, so a pause to think does not end the dictation.
 
         give_up > 0: also stop if nobody has started talking after that many seconds.
         quick_first > 0: a short first phrase (a command) is cut after this much quiet instead of
@@ -503,7 +535,11 @@ class Listener:
                     phrase = phrase[-int(0.5 * BYTES_PER_SEC):]  # keep a little lead-in only
                 self.mid_phrase = heard_in_phrase
                 if silence_stop and heard_any and now - last_loud >= silence_stop:
-                    break   # they are done
+                    so_far = " ".join(texts)
+                    thinking = (self._put > self._done or heard_in_phrase or sounds_unfinished(so_far)
+                                or bool(unfinished and _ask(unfinished, so_far)))
+                    if not thinking or now - last_loud >= max(long_pause, silence_stop):
+                        break   # they are done
                 if give_up and not heard_any and now - started >= give_up:
                     break   # a follow-up nobody used
                 if silence_stop and not heard_any and now - started >= max(NOTHING_HEARD, silence_stop):

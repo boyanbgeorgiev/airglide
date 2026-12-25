@@ -9,6 +9,7 @@ import json
 import os
 import tempfile
 import threading
+import time
 import uuid
 
 import dbus
@@ -96,8 +97,25 @@ def send_command(name: str) -> bool:
         return False
 
 
-def run(js_body: str, timeout: float = 3.0):
-    """Run JS in KWin. The body must call reply(value) exactly once; value is JSON-encoded."""
+def run(js_body: str, timeout: float = 3.0, retries: int = 1):
+    """Run JS in KWin. The body must call reply(value) exactly once; value is JSON-encoded.
+
+    KWin is sometimes too busy to answer within the timeout (seen during long tasks, while
+    screenshots are taken): then it is tried again with more time before giving up.
+    """
+    for attempt in range(retries + 1):
+        try:
+            return _run_once(js_body, timeout * (attempt + 1))
+        except TimeoutError:
+            if attempt == retries:
+                raise
+        except dbus.DBusException:
+            if attempt == retries:
+                raise
+            time.sleep(0.2)
+
+
+def _run_once(js_body: str, timeout: float):
     start()
     token = uuid.uuid4().hex
     ev = threading.Event()
@@ -225,7 +243,7 @@ workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === id) {
   var area = workspace.clientArea(KWin.MaximizeArea, w);
   var full = Math.abs(w.frameGeometry.width - area.width) < 4 && Math.abs(w.frameGeometry.height - area.height) < 4;
   w.setMaximize(!full, !full); found = true; } });
-reply(found);""" % json.dumps(window_id)))
+reply(found);""" % json.dumps(window_id), retries=0))   # done twice it would undo itself
 
 
 def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: int = 0,

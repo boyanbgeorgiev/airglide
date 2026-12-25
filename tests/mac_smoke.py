@@ -4,6 +4,7 @@ Prints what each macOS backend returns; exits non-zero if something that needs n
 permission fails.
 """
 import json
+import os
 import subprocess
 import sys
 import time
@@ -89,6 +90,20 @@ def elements():
 
 
 check("elements of the active window", elements, needed=False)
+
+
+def read_text():
+    # A window with known text: Finder showing the home folder.
+    subprocess.run(["open", "-a", "Finder", os.path.expanduser("~")])
+    time.sleep(2.5)
+    w = next((w for w in kwin.windows() if "finder" in (w.get("app") or "").lower()), None)
+    if not w:
+        return "no Finder window"
+    text = a11y.text_of(w, limit=600)
+    return len(text), text[:200]
+
+
+check("read_text (Finder)", read_text, needed=False)
 
 print("FAILED:", failed if failed else "nothing")
 sys.exit(1 if failed else 0)

@@ -14,6 +14,7 @@ KEYRING_SERVICE = "airglide"
 KEYRING_USER = "anthropic-api-key"
 GROQ_USER = "groq-api-key"
 CLOUDFLARE_USER = "cloudflare-ai-token"
+SETTINGS_VERSION = 3
 
 
 @dataclass
@@ -21,7 +22,9 @@ class Settings:
     backend: str = ""                # "subscription" (Claude Code), "api" (API key), "" = pick
     code_model: str = ""             # model for the subscription backend; "" = the plan's default
     model: str = "claude-opus-5-5"   # model for the API-key backend
-    effort: str = "low"              # low is quick enough to feel like an assistant
+    effort: str = "low"              # quick requests: low is quick enough to feel like an assistant
+    deep_effort: str = "high"        # tasks with a goal (several steps, "keep going", T3 Code work)
+    think_mode: str = "auto"         # "auto": quick or deep by the request; "quick" / "deep": always that
     speak_replies: bool = False
     whisper_model: str = "small"     # local model: tiny, base, small, medium (live preview / offline)
     speech_service: str = "groq"     # "groq" = accurate final text from Groq; "local" = only on this computer
@@ -33,7 +36,8 @@ class Settings:
     only_my_voice: bool = True       # with a voice profile: skip phrases in other voices
     send_pause: float = 4.0          # while dictating, messages are sent only after this much quiet (or the mic is off)
     follow_up: bool = True           # after a spoken request is done, listen again for a few seconds
-    silence_stop: float = 1.0        # end recording after this much quiet; 0 = only by hand (toggle key)
+    silence_stop: float = 2.5        # end recording after this much quiet; 0 = only by hand (toggle key)
+    reply_hide: float = 0.0          # hide an answer after this many seconds; 0 = it stays until closed
     max_steps: int = 80              # model turns per request (API backend)
     confirm_risky: bool = False      # ask before closing, deleting, sending (off: approve everything)
     extra: dict = field(default_factory=dict)
@@ -51,7 +55,20 @@ class Settings:
         except (OSError, ValueError):
             return cls()
         known = {k: v for k, v in data.items() if k in cls.__dataclass_fields__}
-        return cls(**known)
+        s = cls(**known)
+        if int(s.extra.get("v", 0)) < SETTINGS_VERSION:
+            s._migrate(int(s.extra.get("v", 0)))
+        return s
+
+    def _migrate(self, old: int) -> None:
+        """Bring settings saved by an older version up to date (once)."""
+        if old < 3 and self.silence_stop and self.silence_stop < 2.0:
+            self.silence_stop = 2.5   # 1 s cut them off mid-thought: room to think between sentences
+        self.extra["v"] = SETTINGS_VERSION
+        try:
+            self.save()
+        except OSError:
+            pass
 
     def save(self) -> None:
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
