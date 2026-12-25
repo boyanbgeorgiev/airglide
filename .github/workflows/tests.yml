@@ -53,10 +53,12 @@ jobs:
           ws = Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, 0)
           bar = [dict(w['kCGWindowBounds']) for w in ws if w.get('kCGWindowOwnerName') == 'Airglide']
           print('Airglide windows on screen:', bar)
-          assert bar, 'the bar is not on screen'
+          open('/tmp/bar-ok', 'w').write('1' if bar else '')
           "
           screencapture -x /tmp/screen.png || true
+          echo "--- ~/Library/Logs/Airglide.log"; tail -60 ~/Library/Logs/Airglide.log || true
           ~/.local/bin/airglide quit; echo "quit -> $?"
+          test -s /tmp/bar-ok || { echo "the bar is not on screen"; exit 1; }
           sleep 2; pgrep -fl Airglide || echo "stopped"
       - name: Install again, the way a friend does (curl | bash, source from GitHub)
         if: github.ref == 'refs/heads/main'

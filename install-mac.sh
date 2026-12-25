@@ -97,6 +97,17 @@ os.environ.setdefault("PYTHONPATH", _app)
 if os.environ.pop("AIRGLIDE_BUNDLE", None) == "1":
     os.environ["PATH"] = os.pathsep.join([os.path.expanduser("~/.local/bin"), "/opt/homebrew/bin",
                                           "/usr/local/bin", os.environ.get("PATH", "/usr/bin:/bin")])
+    # Started by macOS there is no terminal: what it prints goes to ~/Library/Logs/Airglide.log.
+    _log = os.path.expanduser("~/Library/Logs/Airglide.log")
+    try:
+        os.makedirs(os.path.dirname(_log), exist_ok=True)
+        if os.path.exists(_log) and os.path.getsize(_log) > 2_000_000:
+            os.replace(_log, _log + ".old")
+        sys.stdout = sys.stderr = open(_log, "a", buffering=1, encoding="utf-8")
+        import faulthandler
+        faulthandler.enable(sys.stderr)
+    except OSError:
+        pass
     from airglide.app import main
     sys.exit(main(["airglide", "open"]))
 PYBOOT
