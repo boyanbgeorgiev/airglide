@@ -11,8 +11,6 @@ import datetime as dt
 import time
 from dataclasses import dataclass, field
 
-import anthropic
-
 from . import kwin
 from .actions import Cancelled, Env, Executor, ToolError
 from .plat import fit
@@ -221,6 +219,8 @@ class Agent:
         self.settings = settings
         self.env = env
         self.api_key = api_key
+        import anthropic   # here, not at the top: the package takes seconds to load, and the
+        self.BadRequestError = anthropic.BadRequestError   # subscription backend never needs it
         self.client = anthropic.Anthropic(api_key=api_key, max_retries=2, timeout=120)
         self.session = Session()
         self.ex = Executor(env, settings.confirm_risky)
@@ -320,7 +320,7 @@ class Agent:
                 # If a safety classifier declines, the API reruns the request on a fallback model.
                 return self.client.beta.messages.create(
                     betas=["server-side-fallback-2026-07-01"], fallbacks="default", **kwargs)
-            except anthropic.BadRequestError as e:
+            except self.BadRequestError as e:
                 if "fallback" not in str(e).lower():
                     raise
                 self.use_fallbacks = False
