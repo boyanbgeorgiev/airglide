@@ -124,6 +124,11 @@ exec "$EXE" -m airglide "\$@"
 SH
 chmod +x "$HOME/.local/bin/airglide"
 
+say "Skill за агентите (Claude Code, Codex): могат да пускат Airglide за задачи на десктопа"
+for d in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
+  mkdir -p "$d/airglide" && cp -f "$SRC/skills/airglide/SKILL.md" "$d/airglide/SKILL.md"
+done
+
 say "Пускане при влизане"
 mkdir -p "$HOME/Library/LaunchAgents"
 AGENT="$HOME/Library/LaunchAgents/org.airglide.app.plist"

@@ -42,6 +42,7 @@ def _for_code(text: str) -> str:
 LEVELS = {
     "quick": {"idle": SESSION_IDLE, "shots": 40},
     "deep": {"idle": 45 * 60, "shots": 0},     # 0: no limit
+    "run": {"idle": 45 * 60, "shots": 0},      # an instance doing a task handed over by another agent
 }
 THINKING = ["--thinking=adaptive", "--thinking-display=summarized"]   # summaries of its thinking, for the person
 RESULT_KEEP = {"t3_wait": 8000, "t3_read": 8000, "read_text": 1500, "laptop_context": 1500, "clipboard": 600}
@@ -150,7 +151,7 @@ class CodeAgent:
         self.proc = None
 
     def effort(self) -> str:
-        if self.level == "deep":
+        if self.level in ("deep", "run"):
             return getattr(self.settings, "deep_effort", "high") or "high"
         return self.settings.effort or "low"
 

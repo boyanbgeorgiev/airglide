@@ -99,6 +99,11 @@ sed 's#show$#background#' "$APPS/airglide.desktop" > "$AUTOSTART/airglide.deskto
 echo "X-KDE-autostart-phase=2" >> "$AUTOSTART/airglide.desktop"
 update-desktop-database "$APPS" 2>/dev/null || true
 
+say "Skill за агентите (Claude Code, Codex): могат да пускат Airglide за задачи на десктопа"
+for d in "$HOME/.claude/skills" "$HOME/.agents/skills"; do
+  mkdir -p "$d/airglide" && cp -f "$SRC/skills/airglide/SKILL.md" "$d/airglide/SKILL.md"
+done
+
 say "Модел за разпознаване на говор (свалят се ~480 MB само първия път)"
 "$VENV/bin/python" -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')" \
   || echo "  (ще се свали при първото говорене)"

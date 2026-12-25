@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QPushButton, QScrollArea, QSizePolicy, QSplitter, QSystemTrayIcon,
                                QTextBrowser, QToolButton, QVBoxLayout, QWidget)
 
-from . import commands, config, context, desktop, history, kwin, plat
+from . import commands, config, context, desktop, history, kwin, plat, runs
 from .inputdev import VirtualInput
 from .speech import (LONG_PAUSE, CloudChain, CloudflareTranscriber, GroqTranscriber, Listener, Speaker,
                      engine_label, record_phrase, sounds_unfinished)
@@ -504,7 +504,7 @@ class HistoryWindow(QWidget):
         self.shown = [e for e in self.items if self._matches(e, q)]
         for e in self.shown:
             when = time.strftime("%d.%m %H:%M", time.localtime(e.get("t", 0)))
-            mark = "🧠 " if e.get("level") == "deep" else ""
+            mark = {"deep": "🧠 ", "run": "🤖 "}.get(e.get("level"), "")
             item = QListWidgetItem(f"{when}  {mark}{' '.join(e.get('ask', '').split())[:90]}")
             item.setToolTip(e.get("ask", "")[:500])
             self.list.addItem(item)
@@ -964,6 +964,9 @@ class Airglide(QObject):
         self.wrapped = True                # the latest answers are on show
         self._answer: list = []
         self._answered = threading.Event()
+        # Runs: tasks other agents hand over (`airglide run`), each to an instance of its own.
+        self.run_of: dict[int, str] = {}   # request id -> run id
+        self.runs_seen: set[str] = set()
 
         self.desktop_w, self.desktop_h = desktop.desktop_size()
         self.vin = VirtualInput(self.desktop_w, self.desktop_h)
@@ -1027,6 +1030,11 @@ class Airglide(QObject):
         kwin.on_command("talk", lambda: b.command.emit("talk"))
         kwin.on_command("show", lambda: b.command.emit("show"))
         kwin.on_command("quit", lambda: b.command.emit("quit"))
+        kwin.on_command("runs", lambda: b.command.emit("runs"))
+        self.runs_timer = QTimer(self)
+        self.runs_timer.timeout.connect(self.check_runs)
+        self.runs_timer.start(3000)
+        QTimer.singleShot(2000, self.check_runs)
         kwin.app_handlers.update(status=b.status.emit, confirm=self._confirm, point=b.point.emit,
                                  focus_target=self._focus_target, target_info=lambda: self.target,
                                  dictation=self._dictation_state, request_id=lambda: self.cur_id)
@@ -1209,6 +1217,10 @@ class Airglide(QObject):
             self.quit()
         elif action == "history-refresh" and self.history_win is not None:
             self.history_win.reload()
+        elif action == "runs":
+            self.check_runs()
+        elif action == "show-passive":
+            self._show_passive()
 
     # ----------------------------------------------------------- voice
     def talk(self):
@@ -1483,7 +1495,10 @@ class Airglide(QObject):
         self.cancel.set()
         self.follow_text = ""
         with self.work_lock:
+            dropped = [e["texts"][0] for e in self.pending if e["kind"] == "run"]
             self.pending.clear()
+        for rid in dropped:
+            _safe(runs.finish, rid, "stopped", "Спряно от човека, преди да започне.")
             self.waiting_id = None
         if self.bar.listening:
             self.listener.stop(discard=True)
@@ -1565,10 +1580,10 @@ class Airglide(QObject):
             else:
                 self.req_log[d] = {"ask": [], "did": [], "reply": "", "t0": time.time()}
         if log["ask"] and log["reply"]:
-            app = (self.target or {}).get("app", "")
+            app = log.get("app") or (self.target or {}).get("app", "")
             secs = time.time() - log["t0"] if log.get("t0") else 0.0
             _safe(history.add, " ".join(log["ask"]), log["reply"], log["did"], app,
-                  steps=log.get("steps"), level=self.req_level.get(d, ""), seconds=secs)
+                  steps=log.get("steps"), level=self.req_level.get(d, "").split(":")[0], seconds=secs)
             if self.history_win is not None and self.history_win.isVisible():
                 self.bridge.command.emit("history-refresh")
 
@@ -1605,6 +1620,15 @@ class Airglide(QObject):
             QTimer.singleShot(400, lambda: self._maybe_follow_up(answer))
 
     def _handle(self, d: int, kind: str, texts: list[str]) -> str:
+        if kind == "run":
+            try:
+                return self._do_run(d, texts[0])
+            except Exception as e:
+                traceback.print_exc()
+                _safe(runs.finish, texts[0], "failed", f"Грешка в Airglide: {e}")
+                with self.work_lock:
+                    self.run_of.pop(d, None)
+                return f"🤖 Задачата не стана: {e}"
         first = d not in self.started
         if kind in ("voice", "typed") and first and len(texts) == 1:
             plan = commands.parse(texts[0], self._can_open)
@@ -1660,6 +1684,128 @@ class Airglide(QObject):
             self.deep_until = time.time() + DEEP_STICKY
         self.need_input = NEED_TAG in reply
         return strip_tags(reply)
+
+    # ----------------------------------------------------------- runs: tasks from other agents
+    def check_runs(self):
+        """Take new runs (`airglide run`) into the queue; act on stop requests; close instances
+        nobody has used for a while."""
+        for r in _safe(lambda: list(runs.unseen(self.runs_seen))) or []:
+            if r.get("status") == "queued":
+                self._take_run(r)
+            elif r["id"] not in self.run_of.values():   # left "running" by an Airglide that is gone
+                _safe(runs.finish, r["id"], "failed", "Airglide беше спрян или рестартиран по време на задачата.")
+        with self.work_lock:
+            taken = list(self.run_of.items())
+        for d, rid in taken:
+            if runs.stop_requested(rid):
+                self._stop_run(d, rid)
+        self._close_idle_runs()
+
+    def _take_run(self, r: dict):
+        rid = r["id"]
+        from_t3 = bool((r.get("requester") or {}).get("t3_thread"))
+        with self.work_lock:
+            self.seq += 1
+            d = self.seq
+            self.req_log[d] = {"ask": ["🤖 " + r.get("task", "")], "did": [], "reply": "", "t0": time.time(),
+                               "app": "T3 Code → Airglide" if from_t3 else "airglide run"}
+            self.ended.add(d)
+            self.run_of[d] = rid
+            self.req_level[d] = "run:" + (r.get("root") or rid)   # follow-ups share the instance
+            self._enqueue(d, "run", rid)
+            ahead = sum(1 for e in self.pending if e["id"] < d) + (1 if self.working else 0)
+            start = not (self.working or self._held())
+            if start:
+                self.working = True
+        _safe(runs.update, rid, status="queued", position=ahead, accepted=time.time())
+        if not self.bar.listening:
+            self.voice = False   # a run's answer is not followed by the mic
+        if start:
+            self._start_worker()
+
+    def _stop_run(self, d: int, rid: str):
+        with self.work_lock:
+            queued = any(e["id"] == d for e in self.pending)
+            self.pending = [e for e in self.pending if e["id"] != d]
+            current = self.cur_id == d
+            if queued:
+                self.run_of.pop(d, None)
+                self.req_log.pop(d, None)
+        if queued:
+            _safe(runs.finish, rid, "stopped", "Спряно, преди да започне (airglide runs stop).")
+        elif current and (ca := self._agents.get(self.req_level.get(d, ""))) is not None:
+            ca.stop()
+
+    def _close_idle_runs(self):
+        """Instances live on for follow-ups: the two used last stay up to INSTANCE_IDLE, older go."""
+        with self.work_lock:
+            busy = {self.req_level.get(e["id"]) for e in self.pending} | {self.req_level.get(self.cur_id)}
+        idle = sorted((k for k in list(self._agents) if k.startswith("run:") and k not in busy),
+                      key=lambda k: self._agents[k].last_used)
+        for i, k in enumerate(idle):
+            ca = self._agents[k]
+            if i < len(idle) - 2 or time.time() - ca.last_used > runs.INSTANCE_IDLE:
+                ca.close()
+                self._agents.pop(k, None)
+
+    def _do_run(self, d: int, rid: str) -> str:
+        """Work on a run (worker thread) and write its report."""
+        r = runs.load(rid) or {"id": rid, "task": ""}
+        key = self.req_level.get(d) or "run:" + rid
+        t0 = time.time()
+        old = self._agents.get(key)
+        same = bool(r.get("parent")) and old is not None and old.proc is not None and old.proc.poll() is None
+        runs.update(rid, status="running", started=t0, position=0, same_instance=same)
+        tid = (r.get("requester") or {}).get("t3_thread")
+        title = ""
+        if tid:
+            title = _safe(lambda: (context.t3_show(tid, 0).get("thread") or {}).get("title", "")) or ""
+            if title:
+                runs.update(rid, thread_title=title)
+                r["thread_title"] = title
+        self.bridge.command.emit("show-passive")
+        self.bridge.status.emit(("🤖 Задача от T3" + (f" «{title}»" if title else "") if tid else "🤖 Задача")
+                                + ": " + " ".join(r.get("task", "").split())[:160])
+
+        def stopped():
+            return self.cancel.is_set() or runs.stop_requested(rid)
+
+        reply = self._ask_model(runs.prompt(r, same), key)
+        agent = self._agents.get(key)
+        did = list(getattr(agent, "actions", []) or [])
+        turns = 0
+        # It ends with [DONE] or [NEED_INPUT]; anything else is sent on its way again a few times.
+        while not stopped() and turns < MAX_NUDGES["deep"] and DONE_TAG not in reply and NEED_TAG not in reply \
+                and runs.outcome(reply, False) != "failed":
+            turns += 1
+            if is_waiting(reply):
+                reply = self._ask_model("[done speaking]", key)
+            else:
+                self.bridge.status.emit("Продължавам към целта…")
+                reply = self._ask_model(CONTINUE, key)
+            did += list(getattr(agent, "actions", []) or [])
+        status = runs.outcome(reply, stopped())
+        clean = strip_tags(strip_waiting(reply) if is_waiting(reply) else reply)
+        if status == "stopped":
+            clean = "Спряно, преди да свърши." + (f" Последно: {clean}" if clean and clean != "Спрях." else "")
+        with self.work_lock:
+            log = self.req_log.get(d) or {}
+            steps = list(log.get("steps") or [])
+            if d in self.req_log:
+                self.req_log[d]["did"] += did
+        shot = ""
+        try:
+            img = desktop.capture()
+            img.thumbnail((1600, 1600))
+            img.save(runs.folder(rid) / "screen.png")
+            shot = str(runs.folder(rid) / "screen.png")
+        except Exception as e:
+            print(f"run {rid}: no screenshot ({e!r})", file=sys.stderr)
+        _safe(runs.finish, rid, status, clean, steps, did, shot, time.time() - t0,
+              extra={"effort": agent.effort() if agent is not None and hasattr(agent, "effort") else ""})
+        with self.work_lock:
+            self.run_of.pop(d, None)
+        return "🤖 " + clean
 
     def _explain_error(self, e: Exception) -> str:
         try:
@@ -1723,7 +1869,7 @@ class Airglide(QObject):
         from .claude_code import CodeAgent
         ca = self._agents.get(level)
         if ca is None:
-            ca = self._agents[level] = CodeAgent(self.settings, lambda: self.target, level)
+            ca = self._agents[level] = CodeAgent(self.settings, lambda: self.target, level.split(":")[0])
             ca.on_trace = self._trace_from_worker
         ca.settings = self.settings
         return ca
