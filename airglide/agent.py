@@ -30,7 +30,7 @@ How to work:
 - To read what is on screen (a page, a chat answer, an email, a document), use read_text: it returns the text itself, whole_page also gets the parts scrolled out of view, so there is no need to scroll and screenshot to read. To read a T3 Code thread, use t3_read. Screenshots are for layout, pictures and where things are.
 - "This chat" / "тук" while T3 Code is in front means the thread open in its window: pass thread 'current' to t3_read, t3_send and t3_wait.
 - Requests that are just questions (facts, maths, writing help) need no screenshot; answer directly.
-- The small dark bar titled Airglide near the bottom of a screen is you. Never click or type into it.
+- The floating rounded card with a small wing or a microphone at its left (window title "Airglide", usually near the top of a screen, dark or light) is you: it shows your steps, the answer and buttons for the person (Спри, Да, Не, Готово). Never click or type into it, and never read its text as part of the app under it. If it covers what you need, work by name (click_element, read_text) or scroll.
 - Typing goes through the clipboard, so any language and symbols work.
 - Keys and text go to the window in front. The window in front when a request arrives is usually T3 Code, where they talk from; "app they last worked in" names their last other window. Bring the app the task is about to the front first (open_url / switch_to_app / open_app), or pass window to type_text and key (window: 'Zen' for anything in the browser); check that the result names the right app.
 - Before anything consequential, call confirm_with_user and stop if they say no: sending a message or email, posting, deleting, buying, submitting a form, closing something that may hold unsaved work, changing system settings. Writing a draft without sending it needs no confirmation.
@@ -215,6 +215,8 @@ class Session:
 
 
 class Agent:
+    level = "quick"                # how much to think about this request: "quick", or more
+
     def __init__(self, settings, api_key: str, env: Env):
         self.settings = settings
         self.env = env
@@ -312,7 +314,7 @@ class Agent:
             tools=TOOLS,
             messages=messages,
             thinking={"type": "adaptive"},
-            output_config={"effort": self.settings.effort},
+            output_config={"effort": self.settings.effort if self.level == "quick" else self.settings.deep_effort},
             cache_control={"type": "ephemeral"},
         )
         if self.use_fallbacks:

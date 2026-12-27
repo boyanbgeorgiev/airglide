@@ -308,6 +308,8 @@ class Listener:
         self.last_voice = 0.0       # when speech was last heard (time.time())
         self.mid_phrase = False     # speech recorded but not yet cut into a phrase
         self._put = self._done = 0  # phrases cut / phrases recognised (or skipped)
+        self.closing: tuple | None = None   # (when the mic closes if it stays quiet, how long it waits,
+        #   why: "quiet", "unfinished" (mid-thought: waits longer), "follow" (nobody has spoken yet))
         self._model = None
         self._model_lock = threading.Lock()
         self._stop = threading.Event()
@@ -534,23 +536,32 @@ class Listener:
                 elif not heard_in_phrase and length > 3.0:
                     phrase = phrase[-int(0.5 * BYTES_PER_SEC):]  # keep a little lead-in only
                 self.mid_phrase = heard_in_phrase
-                if silence_stop and heard_any and now - last_loud >= silence_stop:
+                quiet, closing = now - last_loud, None
+                if silence_stop and heard_any and quiet >= min(0.4, silence_stop):
                     so_far = " ".join(texts)
-                    thinking = (self._put > self._done or heard_in_phrase or sounds_unfinished(so_far)
-                                or bool(unfinished and _ask(unfinished, so_far)))
-                    if not thinking or now - last_loud >= max(long_pause, silence_stop):
-                        break   # they are done
+                    unsaid = sounds_unfinished(so_far) or bool(unfinished and _ask(unfinished, so_far))
+                    total = max(long_pause, silence_stop) if unsaid else silence_stop
+                    closing = (last_loud + total, total, "unfinished" if unsaid else "quiet")
+                    if quiet >= silence_stop:
+                        thinking = self._put > self._done or heard_in_phrase or unsaid
+                        if not thinking or quiet >= max(long_pause, silence_stop):
+                            break   # they are done
+                elif give_up and not heard_any:
+                    closing = (started + give_up, give_up, "follow")
+                self.closing = closing
                 if give_up and not heard_any and now - started >= give_up:
                     break   # a follow-up nobody used
                 if silence_stop and not heard_any and now - started >= max(NOTHING_HEARD, silence_stop):
                     break   # nobody is talking
         finally:
+            self.closing = None
             proc.terminate()
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
         if self._discard:
+            self.mid_phrase = False
             jobs.put(None)
             return ""
         if heard_in_phrase:
@@ -575,6 +586,14 @@ def record_phrase(on_level=None, quiet: float = 1.3, max_seconds: float = 20.0,
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     audio = bytearray()
     noise, heard, last_loud, started = None, False, time.time(), time.time()
+
+    def watch():
+        """A microphone that sends nothing would keep the read below waiting for ever."""
+        while proc.poll() is None and time.time() - started < max_seconds and not (stop and stop.is_set()):
+            time.sleep(.1)
+        if proc.poll() is None:
+            proc.terminate()
+    threading.Thread(target=watch, daemon=True).start()
     try:
         while time.time() - started < max_seconds and not (stop and stop.is_set()):
             data = proc.stdout.read(CHUNK * 2)

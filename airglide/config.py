@@ -5,6 +5,7 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import ClassVar
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "airglide"
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "airglide"
@@ -41,6 +42,25 @@ class Settings:
     max_steps: int = 80              # model turns per request (API backend)
     confirm_risky: bool = False      # ask before closing, deleting, sending (off: approve everything)
     extra: dict = field(default_factory=dict)
+
+    # How the interface looks and behaves; kept in `extra`, so older versions leave it alone.
+    UI: ClassVar[dict] = {
+        "theme": "system",         # system, dark, light
+        "text_scale": 1.0,         # 1.0, 1.15, 1.3
+        "less_motion": False,
+        "details_open": True,      # the steps are shown under the line while it works
+        "auto_shrink": True,       # a long task becomes a small pill after 30 s without the mouse
+        "suggestions": True,       # ideas and recent requests under the empty field
+        "welcomed": False,         # the first-run window was closed or finished
+    }
+
+    def ui(self, name: str):
+        return self.extra.get(name, self.UI[name])
+
+    def set_ui(self, name: str, value) -> None:
+        if self.ui(name) != value:
+            self.extra[name] = value
+            self.save()
 
     def effective_backend(self) -> str:
         if self.backend in ("subscription", "api"):

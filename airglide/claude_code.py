@@ -22,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 
+from . import plat
 from .agent import SESSION_IDLE, request_context, system_prompt
 from .config import DATA_DIR
 
@@ -66,9 +67,26 @@ def claude_path() -> str | None:
                           Path("/opt/homebrew/bin/claude"), Path("/usr/local/bin/claude")) if p.exists()), None)
 
 
+_keychain = [0.0, False]         # when it was asked, and what it said
+
+
 def logged_in() -> bool:
-    """True when Claude Code has a claude.ai login (credentials file present)."""
-    return (Path.home() / ".claude/.credentials.json").exists() and claude_path() is not None
+    """Is there a claude.ai login? Claude Code keeps it in a file; on a Mac in the keychain, which is
+    asked only whether it is there, and not each time."""
+    if claude_path() is None:
+        return False
+    if (Path.home() / ".claude/.credentials.json").exists():
+        return True
+    if not plat.MAC:
+        return False
+    if time.monotonic() - _keychain[0] > (120 if _keychain[1] else 3) or not _keychain[0]:
+        try:
+            there = subprocess.run(["security", "find-generic-password", "-s", "Claude Code-credentials"],
+                                   capture_output=True, timeout=3).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            there = False
+        _keychain[:] = [time.monotonic(), there]
+    return _keychain[1]
 
 
 class CodeAgent:

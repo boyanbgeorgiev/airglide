@@ -34,6 +34,8 @@ class Parse(unittest.TestCase):
     def test_maths(self):
         self.assertEqual(c.parse("колко е 84 по 36").reply, "84 × 36 = 3 024")
         self.assertEqual(c.parse("what is 10 divided by 4").reply, "10 ÷ 4 = 2.5")
+        self.assertEqual(c.parse("колко е 10 делено на 4").reply, "10 ÷ 4 = 2,5")
+        self.assertEqual(c.parse("колко е 15% от 240").reply, "15% от 240 = 36")
 
     def test_type_keeps_case(self):
         self.assertEqual(steps("напиши Здравей, Иване!"), [("type", "Здравей, Иване!")])

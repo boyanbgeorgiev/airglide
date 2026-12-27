@@ -316,7 +316,7 @@ def apps() -> list[App]:
 
 
 ALIASES = {
-    "калкулатор": "kcalc", "calculator": "kcalc", "браузър": "browser", "браузъра": "browser",
+    "калкулатор": "kcalc", "калкулатора": "kcalc", "calculator": "kcalc", "браузър": "browser", "браузъра": "browser",
     "терминал": "konsole", "терминала": "konsole", "terminal": "konsole",
     "файлове": "dolphin", "files": "dolphin", "file manager": "dolphin", "файловия мениджър": "dolphin",
     "настройки": "systemsettings", "settings": "systemsettings", "system settings": "systemsettings",

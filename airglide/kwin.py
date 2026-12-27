@@ -180,14 +180,28 @@ def active_window() -> dict | None:
 WATCH_PLUGIN = "airglide_watch"
 
 
+_kwin_seen = False
+
+
 def watch_activation(handler) -> None:
     """handler(window info) runs (on the GLib thread) whenever another app's window becomes active.
 
     A KWin script stays loaded for this, so the app always knows which window the person (or
     the assistant) is working in, without asking KWin at the moment it matters.
     """
+    global _kwin_seen
     start()
     _handlers["__activated__"] = handler
+    if not _kwin_seen:
+        _kwin_seen = True
+        owners = []
+
+        def owner(name):         # KWin started again: the script went with the old one
+            if name and owners and owners[-1] != name:
+                threading.Thread(target=watch_activation, args=(_handlers["__activated__"],), daemon=True).start()
+            if name:
+                owners.append(name)
+        _bus.watch_name_owner("org.kde.KWin", owner)
     scripting = _bus.get_object("org.kde.KWin", "/Scripting")
     try:
         scripting.unloadScript(WATCH_PLUGIN, dbus_interface="org.kde.kwin.Scripting")
@@ -195,7 +209,7 @@ def watch_activation(handler) -> None:
         pass
     script = WINDOW_FIELDS + """
 function send(w) {
-  if (w && w.resourceClass !== "airglide" && w.normalWindow)
+  if (w && w.resourceClass !== "airglide" && (w.normalWindow || w.dialog || w.utility))
     callDBus(%s, %s, %s, "activated", JSON.stringify(info(w)));
 }
 workspace.windowActivated.connect(send);
@@ -247,34 +261,41 @@ reply(found);""" % json.dumps(window_id), retries=0))   # done twice it would un
 
 
 def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: int = 0,
-              activate: bool = False, screen_of: str | None = None, restore: str | None = None) -> dict | None:
+              activate: bool | None = False, screen_of: str | None = None, restore: str | None = None,
+              pad: tuple = (0, 0, 0, 0)) -> dict | None:
     """Place one of airglide's own windows. Wayland apps cannot move themselves; KWin can.
 
-    mode 'bottom': centred near the bottom of the active screen (or of the screen holding
-    window `screen_of`); mode 'top': x, y are the offset of the window's top centre from the
-    top centre of that screen; mode 'at': top-left at x, y in desktop pixels.
+    mode 'top': x, y are the offset of what is seen of the window (without `pad`: how far its
+    shadow reaches at the left, top, right, bottom) from the top centre of the active screen, or of
+    the screen holding window `screen_of` ("own": the screen it is on now); mode 'at': the window's top-left at x, y in desktop
+    pixels. The window keeps the size it has.
+
+    activate: True gives it the keyboard; False makes sure it does not have it (the window
+    `restore` gets it back); None leaves the keyboard alone.
+    Returns {x, y, top, bottom} (of the window; the edges of the screen's work area), or None
+    while the window is not there yet.
     """
     return run("""
-var caption = %s, mode = %s, W = %d, H = %d, X = %d, Y = %d, act = %s, ref = %s, restore = %s;
+var caption = %s, mode = %s, W = %d, H = %d, X = %d, Y = %d, act = %s, ref = %s, restore = %s, P = %s;
 var me = null;
 workspace.stackingOrder.forEach(function(w){ if (w.resourceClass === "airglide" && w.caption === caption) me = w; });
 if (!me) { reply(null); } else {
   var screen = workspace.activeScreen;
-  if (ref) workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === ref) screen = w.output; });
-  if (mode === "bottom") {
-    var area = workspace.clientArea(KWin.MaximizeArea, screen, workspace.currentDesktop);
-    X = Math.round(area.x + (area.width - W) / 2); Y = Math.round(area.y + area.height - H - 18);
-  } else if (mode === "top") {
-    var area = workspace.clientArea(KWin.MaximizeArea, screen, workspace.currentDesktop);
-    X = Math.round(area.x + (area.width - W) / 2 + X); Y = Math.round(area.y + Y);
-    X = Math.max(area.x, Math.min(X, area.x + area.width - W));
-    Y = Math.max(area.y, Math.min(Y, area.y + area.height - H));
+  if (ref === "own") screen = me.output;
+  else if (ref) workspace.stackingOrder.forEach(function(w){ if (String(w.internalId) === ref) screen = w.output; });
+  if (mode === "at") screen = me.output;
+  var area = workspace.clientArea(KWin.MaximizeArea, screen, workspace.currentDesktop);
+  if (mode === "top") {
+    X = Math.round(area.x + (area.width - W) / 2 + X); Y = Math.round(area.y + Y - P[1]);
+    X = Math.max(area.x - P[0], Math.min(X, area.x + area.width - W + P[2]));
+    Y = Math.max(area.y - P[1], Math.min(Y, area.y + area.height - H + P[3]));
   }
-  me.frameGeometry = {x: X, y: Y, width: W, height: H};
+  var g = me.frameGeometry;
+  if (g.x !== X || g.y !== Y) me.frameGeometry = {x: X, y: Y, width: g.width, height: g.height};
   me.keepAbove = true; me.skipTaskbar = true; me.skipSwitcher = true; me.skipPager = true;
   me.onAllDesktops = true;
   if (act) workspace.activeWindow = me;
-  if (!act && workspace.activeWindow === me) {
+  if (act === false && workspace.activeWindow === me) {
     // A window that only shows something must not keep the keyboard: give it back to the
     // window that had it (not just the topmost one, which may be another app).
     var order = workspace.stackingOrder, back = null;
@@ -285,21 +306,23 @@ if (!me) { reply(null); } else {
     }
     if (back) workspace.activeWindow = back;
   }
-  reply({x: X, y: Y});
-}""" % (json.dumps(caption), json.dumps(mode), width, height, x, y,
-        "true" if activate else "false", json.dumps(screen_of), json.dumps(restore)))
+  reply({x: X, y: Y, top: area.y, bottom: area.y + area.height});
+}""" % (json.dumps(caption), json.dumps(mode), width, height, x, y, json.dumps(activate),
+        json.dumps(screen_of), json.dumps(restore), json.dumps(list(pad))))
 
 
-def own_offset(caption: str) -> dict | None:
-    """Where one of our windows is, as place_own's 'top' offsets on the screen it is on."""
+def own_offset(caption: str, pad: tuple = (0, 0, 0, 0)) -> dict | None:
+    """Where one of our windows is, as place_own's 'top' offsets on the screen it is on, and that
+    screen's edges."""
     return run("""
-var me = null;
+var me = null, P = %s;
 workspace.stackingOrder.forEach(function(w){ if (w.resourceClass === "airglide" && w.caption === %s) me = w; });
 if (!me) { reply(null); } else {
   var area = workspace.clientArea(KWin.MaximizeArea, me.output, workspace.currentDesktop);
   var g = me.frameGeometry;
-  reply({x: Math.round(g.x + g.width / 2 - (area.x + area.width / 2)), y: Math.round(g.y - area.y)});
-}""" % json.dumps(caption))
+  reply({x: Math.round(g.x + g.width / 2 - (area.x + area.width / 2)), y: Math.round(g.y + P[1] - area.y),
+         top: area.y, bottom: area.y + area.height});
+}""" % (json.dumps(list(pad)), json.dumps(caption)))
 
 
 SHORTCUT_COMPONENT = "airglide"
@@ -337,6 +360,20 @@ def register_shortcuts(shortcuts: dict[str, tuple[str, list[int], list[int]]], h
     _bus.add_signal_receiver(pressed, signal_name="globalShortcutPressed",
                              dbus_interface="org.kde.kglobalaccel.Component",
                              path="/component/" + SHORTCUT_COMPONENT)
+    return out
+
+
+def shortcut_names(shortcuts) -> dict[str, str]:
+    """action -> the key that works for it now ("Meta+Space"), "" when another program has it.
+    They can change it at any time in System Settings."""
+    from PySide6.QtGui import QKeySequence
+    ka = dbus.Interface(_bus.get_object("org.kde.kglobalaccel", "/kglobalaccel"), "org.kde.KGlobalAccel")
+    out = {}
+    for action, (friendly, keys, *_) in shortcuts.items():
+        now = ka.shortcut(dbus.Array([SHORTCUT_COMPONENT, action, "Airglide", friendly], signature="s"))
+        now = [int(c) for c in now if int(c)]
+        code = next((k for k in keys if k in now), now[0] if now else 0)      # ours, if it is one of theirs
+        out[action] = QKeySequence(code).toString() if code else ""
     return out
 
 

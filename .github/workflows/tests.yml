@@ -40,6 +40,9 @@ jobs:
         run: ~/Applications/Airglide.app/Contents/MacOS/Airglide tests/mac_smoke.py
       - name: Unit tests
         run: QT_QPA_PLATFORM=offscreen ~/Applications/Airglide.app/Contents/MacOS/Airglide -m unittest discover -s tests -t . -v
+      - name: Every window, drawn by macOS
+        run: |
+          for m in dark light; do ~/Applications/Airglide.app/Contents/MacOS/Airglide tests/shots.py /tmp/shots $m; done
       - name: Start the app and show the bar
         run: |
           rm -f /tmp/airglide-$(id -u).sock
@@ -71,5 +74,7 @@ jobs:
         if: always()
         with:
           name: mac-screen-${{ matrix.os }}
-          path: /tmp/screen.png
+          path: |
+            /tmp/screen.png
+            /tmp/shots
           if-no-files-found: ignore

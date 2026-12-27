@@ -20,9 +20,12 @@ _lock = threading.Lock()
 
 
 def add(request: str, reply: str, actions: list[str], app: str = "", steps: list | None = None,
-        level: str = "", seconds: float = 0.0) -> None:
+        level: str = "", seconds: float = 0.0, status: str = "", run: str = "") -> None:
     """One finished request: what was asked, the answer in full, and every step (its thinking,
-    what it said, each action, what T3 Code answered) for the history window."""
+    what it said, each action, what T3 Code answered) for the history window.
+
+    status: done, need (it waits for the person), stopped, failed ("" = done, as in old entries).
+    run: the id of a task another agent handed over (its report is in runs.folder(run))."""
     entry = {"t": time.time(), "ask": request[:4000], "did": actions[:80], "reply": reply[:20000], "app": app}
     if steps:
         entry["steps"] = [dict(st, text=str(st.get("text", ""))[:STEP_TEXT.get(st.get("k"), 1000)])
@@ -31,14 +34,33 @@ def add(request: str, reply: str, actions: list[str], app: str = "", steps: list
         entry["level"] = level
     if seconds:
         entry["secs"] = round(seconds, 1)
+    if status and status != "done":
+        entry["status"] = status
+    if run:
+        entry["run"] = run
     with _lock:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            lines = FILE.read_text().splitlines()[-(KEEP - 1):]
+            lines = _lines()[-(KEEP - 1):]
         except OSError:
             lines = []
         lines.append(json.dumps(entry, ensure_ascii=False))
         FILE.write_text("\n".join(lines) + "\n")
+
+
+def _lines() -> list[str]:
+    """The file line by line. Not splitlines(): that would also cut inside an answer, at the
+    odd line ends (U+2028, U+0085) which JSON leaves as they are."""
+    return [x for x in FILE.read_text().split("\n") if x]
+
+
+def _entry(line: str) -> dict:
+    """One line as an entry; {} when it is damaged."""
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return {}
+    return e if isinstance(e, dict) else {}
 
 
 def clear() -> None:
@@ -49,16 +71,42 @@ def clear() -> None:
             f.write(json.dumps({"t": time.time(), "clear": True}) + "\n")
 
 
+def remove(entry: dict) -> int | None:
+    """Take one entry out for good. Returns its place, for put_back; None if it is not there."""
+    with _lock:
+        try:
+            lines = _lines()
+        except OSError:
+            return None
+        for i, line in enumerate(lines):
+            e = _entry(line)
+            if e and e.get("t") == entry.get("t") and e.get("ask") == entry.get("ask"):
+                del lines[i]
+                FILE.write_text("\n".join(lines) + "\n" if lines else "")
+                return i
+    return None
+
+
+def put_back(entry: dict, at: int) -> None:
+    """Undo remove()."""
+    with _lock:
+        try:
+            lines = _lines()
+        except OSError:
+            lines = []
+        lines.insert(max(0, min(at, len(lines))), json.dumps(entry, ensure_ascii=False))
+        FILE.write_text("\n".join(lines) + "\n")
+
+
 def recent(n: int = 8, within: float = 12 * 3600) -> list[dict]:
     try:
-        lines = FILE.read_text().splitlines()
+        lines = _lines()
     except OSError:
         return []
     out = []
     for line in reversed(lines):
-        try:
-            e = json.loads(line)
-        except ValueError:
+        e = _entry(line)
+        if not e:
             continue
         if e.get("clear") or time.time() - e.get("t", 0) > within:
             break
@@ -71,15 +119,12 @@ def recent(n: int = 8, within: float = 12 * 3600) -> list[dict]:
 def entries(limit: int = KEEP) -> list[dict]:
     """Everything on disk, newest last, including what came before a "new conversation"."""
     try:
-        lines = FILE.read_text().splitlines()
+        lines = _lines()
     except OSError:
         return []
     out = []
     for line in lines[-limit * 2:]:
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
+        e = _entry(line)
         if not e.get("clear") and "ask" in e:
             out.append(e)
     return out[-limit:]

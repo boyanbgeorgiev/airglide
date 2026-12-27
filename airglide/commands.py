@@ -231,6 +231,12 @@ def pretty(expr: str) -> str:
     return e.replace("*", " × ").replace("/", " ÷ ").replace("+", " + ").replace("-", " − ")
 
 
+def worked_out(expr: str, value: str, bg: bool) -> str:
+    """The sum and its result, written the way the language writes numbers."""
+    text = f"{pretty(expr)} = {value}"
+    return re.sub(r"(?<=\d)\.(?=\d)", ",", text).replace("% of ", "% от ") if bg else text
+
+
 def _calc_keys(expr: str) -> list[str]:
     # Digits from the main row (keypad digits turn into arrows when Num Lock is off);
     # operators from the keypad, which no keyboard layout remaps.
@@ -274,7 +280,7 @@ def _single(t: str, bg: bool) -> Plan | None:
             value = fmt_num(safe_eval(expr))
             return Plan([Step("open", "калкулатор"), Step("wait_app", "калкулатор"),
                          Step("key", "escape"), *[Step("key", k) for k in _calc_keys(expr)]],
-                        f"{pretty(expr)} = {value}")
+                        worked_out(expr, value, bg))
     m = MATH_RE.match(t)
     expr = _to_expr(m.group(1)) if m else _to_expr(t)
     if expr:
@@ -282,7 +288,7 @@ def _single(t: str, bg: bool) -> Plan | None:
             value = fmt_num(safe_eval(expr))
         except (ValueError, ZeroDivisionError, SyntaxError):
             return Plan([], "Това не мога да го сметна." if bg else "I can't work that out.")
-        return Plan([], f"{pretty(expr)} = {value}")
+        return Plan([], worked_out(expr, value, bg))
 
     m = PRESS_RE.match(t)
     if m:

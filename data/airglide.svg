@@ -1,7 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-    <stop offset="0" stop-color="#8fb0ff"/><stop offset="1" stop-color="#5b5bd6"/></linearGradient></defs>
-  <circle cx="32" cy="32" r="30" fill="url(#g)"/>
-  <path d="M16 40 C26 22 38 18 50 20 L40 30 C32 32 24 36 16 40 Z" fill="#fff"/>
-  <path d="M20 47 L36 41" stroke="#fff" stroke-opacity=".67" stroke-width="3" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#1D3040"/>
+      <stop offset=".62" stop-color="#4E7288"/><stop offset=".86" stop-color="#F0A583"/>
+      <stop offset="1" stop-color="#FFC7A6"/></linearGradient>
+    <linearGradient id="trail" gradientUnits="userSpaceOnUse" x1="4" y1="0" x2="36" y2="0">
+      <stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="#fff"/></linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="17" fill="url(#sky)"/>
+  <path d="M4 47C16 47.500 25 44.500 33 37" fill="none" stroke="url(#trail)" stroke-width="2.600" stroke-linecap="round"/>
+  <g transform="translate(15 8.500) scale(1.270)"><path d="M30.500 9.500C22 8.200 12 9.700 1.800 15.400c-.7.4-.4 1.300.4 1.200 5.600-.9 9.600-1.200 13-.8-1.700 3-3.400 5.900-5.800 9.200-.5.7.2 1.500 1 1.100 6-3.100 11.500-7.700 15.100-12.800 1.900-.9 3.600-2 5-3.200.2-.2.200-.5 0-.6Z" fill="#fff" transform="rotate(-4 16 16)"/></g>
 </svg>

@@ -19,6 +19,8 @@ import time
 import Quartz
 from AppKit import NSRunningApplication, NSScreen, NSWorkspace
 
+from .. import plat
+
 SOCK = f"/tmp/airglide-{os.getuid()}.sock"
 PID_FILE = f"/tmp/airglide-{os.getuid()}.pid"
 OWN_BUNDLE = "org.airglide.app"
@@ -415,8 +417,10 @@ def _everywhere(widget) -> None:
 
 
 def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: int = 0,
-              activate: bool = False, screen_of: str | None = None, restore: str | None = None) -> dict | None:
-    ref = _find(screen_of) if screen_of else None
+              activate: bool | None = False, screen_of: str | None = None, restore: str | None = None,
+              pad: tuple = (0, 0, 0, 0)) -> dict | None:
+    """As kwin.place_own: 'top' offsets are of what is seen (without the shadow, `pad`)."""
+    ref = _find(screen_of) if screen_of and screen_of != "own" else None
 
     def place():
         from PySide6.QtCore import QPoint
@@ -424,32 +428,33 @@ def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: i
         me = _widget(caption)
         if me is None:
             return None
-        if ref:
+        if screen_of == "own":
+            screen = QGuiApplication.screenAt(me.frameGeometry().center())
+        elif mode == "at":
+            screen = QGuiApplication.screenAt(QPoint(int(x + width / 2), int(y + height / 2)))
+        elif ref:
             screen = QGuiApplication.screenAt(QPoint(int(ref["x"] + ref["w"] / 2), int(ref["y"] + ref["h"] / 2)))
         else:
             screen = QGuiApplication.screenAt(QCursor.pos())
         screen = screen or QGuiApplication.primaryScreen()
         area = screen.availableGeometry()
         X, Y = x, y
-        if mode == "bottom":
-            X = round(area.x() + (area.width() - width) / 2)
-            Y = round(area.y() + area.height() - height - 18)
-        elif mode == "top":
+        if mode == "top":
             X = round(area.x() + (area.width() - width) / 2 + x)
-            Y = round(area.y() + y)
-            X = max(area.x(), min(X, area.x() + area.width() - width))
-            Y = max(area.y(), min(Y, area.y() + area.height() - height))
-        me.setGeometry(int(X), int(Y), int(width), int(height))
+            Y = round(area.y() + y - pad[1])
+            X = max(area.x() - pad[0], min(X, area.x() + area.width() - width + pad[2]))
+            Y = max(area.y() - pad[1], min(Y, area.y() + area.height() - height + pad[3]))
+        me.move(int(X), int(Y))
         _everywhere(me)
         if activate:
             from AppKit import NSApplication
             NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
             me.raise_()
             me.activateWindow()
-        return {"x": X, "y": Y}
+        return {"x": X, "y": Y, "top": area.y(), "bottom": area.y() + area.height()}
 
     pos = _on_main(place)
-    if not activate and restore:
+    if activate is False and restore:
         # A window that only shows something must not keep the keyboard.
         front = NSWorkspace.sharedWorkspace().frontmostApplication()
         if front is not None and int(front.processIdentifier()) == os.getpid():
@@ -458,7 +463,7 @@ def place_own(caption: str, mode: str, width: int, height: int, x: int = 0, y: i
     return pos
 
 
-def own_offset(caption: str) -> dict | None:
+def own_offset(caption: str, pad: tuple = (0, 0, 0, 0)) -> dict | None:
     def where():
         from PySide6.QtGui import QGuiApplication
         me = _widget(caption)
@@ -467,7 +472,8 @@ def own_offset(caption: str) -> dict | None:
         g = me.frameGeometry()
         screen = QGuiApplication.screenAt(g.center()) or QGuiApplication.primaryScreen()
         area = screen.availableGeometry()
-        return {"x": round(g.x() + g.width() / 2 - (area.x() + area.width() / 2)), "y": round(g.y() - area.y())}
+        return {"x": round(g.x() + g.width() / 2 - (area.x() + area.width() / 2)),
+                "y": round(g.y() + pad[1] - area.y()), "top": area.y(), "bottom": area.y() + area.height()}
     return _on_main(where)
 
 
@@ -510,6 +516,12 @@ def register_shortcuts(shortcuts: dict, handler) -> dict[str, bool]:
         Quartz.CFRunLoopRun()
     threading.Thread(target=loop, daemon=True, name="hotkeys").start()
     return {a: a in HOTKEYS for a in shortcuts}
+
+
+def shortcut_names(shortcuts) -> dict[str, str]:
+    """action -> the key that works for it now, "" while macOS does not let us hear it."""
+    names = {"talk": plat.TALK_KEY, "toggle": plat.TOGGLE_KEY}
+    return {a: names.get(a, "") if _tap is not None else "" for a in shortcuts}
 
 
 def run(js_body: str, timeout: float = 3.0):

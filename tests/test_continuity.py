@@ -4,6 +4,7 @@ import os
 import queue
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -60,6 +61,29 @@ class PauseToThinkTest(unittest.TestCase):
 
     def test_model_saying_not_finished_waits_longer(self):
         self.assertGreater(self.listen_for("Отвори Zen.", unfinished=lambda t: True), 3.6)
+
+    def test_a_cancelled_dictation_leaves_nothing_behind(self):
+        d = _fake_mic(30)
+        with mock.patch.dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"]):
+            li = speech.Listener("small", "bg", lambda pcm, prompt="": "")
+            t = threading.Thread(target=li.listen, daemon=True)
+            t.start()
+            end = time.time() + 5
+            while not li.mid_phrase and time.time() < end:
+                time.sleep(.02)
+            self.assertTrue(li.mid_phrase)
+            li.stop(discard=True)
+            t.join(5)
+            self.assertFalse(li.mid_phrase)      # or the voice window thinks the bar still listens
+
+    def test_a_silent_microphone_does_not_hang(self):
+        with mock.patch.object(speech, "mic_command", lambda: ["sleep", "20"]):
+            stop = threading.Event()
+            threading.Timer(.3, stop.set).start()
+            t = time.time()
+            self.assertEqual(speech.record_phrase(stop=stop), b"")
+            self.assertEqual(speech.record_phrase(max_seconds=.3), b"")
+        self.assertLess(time.time() - t, 4)
 
     def test_open_ends(self):
         for t in ("Отвори Zen и", "Влез в Gmail, после", "искам да,", "Open the tab and"):

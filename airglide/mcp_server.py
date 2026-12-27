@@ -202,6 +202,9 @@ def main() -> None:
             params = msg.get("params") or {}
             if ex is None:
                 ex = make_executor()
+            else:                      # „Питай, преди да изпратя…“ may have been switched meanwhile
+                from .config import Settings
+                ex.confirm_risky = Settings.load().confirm_risky
             send({"jsonrpc": "2.0", "id": mid, "result": call(ex, params.get("name", ""), params.get("arguments") or {})})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
