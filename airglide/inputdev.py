@@ -163,20 +163,23 @@ class VirtualInput:
             _syn(self.kbd)
             time.sleep(0.008)
 
-    def press(self, combo: str, repeat: int = 1) -> None:
+    # stop: an event that ends it early, always with the keys up again.
+    def press(self, combo: str, repeat: int = 1, stop: threading.Event | None = None) -> None:
         codes = parse_combo(combo)
         with self.lock:
             for _ in range(max(1, repeat)):
+                if stop is not None and stop.is_set():
+                    return
                 self._keys(codes, 1)
                 time.sleep(0.02)
                 self._keys(list(reversed(codes)), 0)
                 time.sleep(0.03)
 
-    def hold(self, combo: str, seconds: float) -> None:
+    def hold(self, combo: str, seconds: float, stop: threading.Event | None = None) -> None:
         codes = parse_combo(combo)
         with self.lock:
             self._keys(codes, 1)
-            time.sleep(min(seconds, 30))
+            (stop or threading.Event()).wait(min(seconds, 30))
             self._keys(list(reversed(codes)), 0)
 
     def modifiers_down(self, mods: str | None) -> list[int]:
@@ -256,7 +259,7 @@ class VirtualInput:
             self.modifiers_up(held)
 
     def scroll(self, direction: str, amount: int = 3, x: float | None = None, y: float | None = None,
-               mods: str | None = None) -> None:
+               mods: str | None = None, stop: threading.Event | None = None) -> None:
         if x is not None and y is not None:
             self.glide(x, y)
         axis, lo, sign = {
@@ -266,6 +269,8 @@ class VirtualInput:
         with self.lock:
             held = self.modifiers_down(mods)
             for _ in range(max(1, min(amount, 50))):
+                if stop is not None and stop.is_set():
+                    break
                 _event(self.ptr, EV_REL, axis, sign)
                 _event(self.ptr, EV_REL, lo, sign * 120)
                 _syn(self.ptr)

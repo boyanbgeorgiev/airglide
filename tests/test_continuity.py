@@ -117,6 +117,17 @@ class LevelTest(unittest.TestCase):
         self.assertEqual(a._level_for(1, "Пусни го в T3 Code"), "deep")
         self.assertEqual(a._level_for(1, "Искам да отидеш в Play Console и да видиш какво още трябва"), "deep")
 
+    def test_go_on_stays_in_the_same_conversation(self):
+        a = self.make()
+        for level in ("quick", "deep"):
+            a.last_level = (level, time.time() - 60)
+            for text in ("Продължи.", "продължи", "Добре, продължи", "давай", "Continue"):
+                self.assertEqual(a._level_for(1, text), level, text)
+        self.assertEqual(a._level_for(1, "Продължи с попълването на Google Play"), "deep")
+        a.last_level = ("quick", time.time() - 60)
+        for text in ("Давай, провери пощата", "Давай, оправи тестовете", "Continue the upload"):     # new work
+            self.assertEqual(a._level_for(1, text), "deep", text)
+
     def test_follow_ups_stay_deep(self):
         a = self.make()
         a.deep_until = time.time() + 100
@@ -159,6 +170,9 @@ class HistoryStepsTest(unittest.TestCase):
         self.history.add("Отвори Gmail", "Отворих го.", ["open_url(gmail.com)"])
         self.assertIn("Отвори Gmail", self.history.since(t))
         self.assertEqual(self.history.since(time.time() + 1), "")
+        self.history.add("Прати го", "Пратих го.", [], conv="c1")          # what it did itself is not news to it
+        self.assertNotIn("Прати го", self.history.since(t, conv="c1"))
+        self.assertIn("Прати го", self.history.since(t, conv="c2"))
 
     def test_describe_steps(self):
         d = self.history.describe
@@ -254,7 +268,7 @@ class KwinRetryTest(unittest.TestCase):
 
 class ExpandTest(unittest.TestCase):
     def test_links_go_back_into_their_paragraph(self):
-        from airglide import a11y
+        from airglide import atspi
 
         class Node:
             def __init__(self, text, kids=()):
@@ -266,7 +280,7 @@ class ExpandTest(unittest.TestCase):
             def queryText(self):
                 return mock.Mock(getText=lambda a, b: self.text)
         p = Node("Виж ￼ и ￼.", [Node("правилата"), Node("цените")])
-        self.assertEqual(a11y._expand(p, p.text), "Виж правилата и цените.")
+        self.assertEqual(atspi._expand(p, p.text), "Виж правилата и цените.")
 
 
 if __name__ == "__main__":

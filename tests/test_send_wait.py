@@ -74,14 +74,14 @@ class SendWaitTest(unittest.TestCase):
         ex.do("type_text", {"text": "времето в София"})
         ex.do("key", {"combo": "Return"})
         self.assertEqual(seq.polls, 2)
-        ex.env.vin.press.assert_called_with("Return", 1)
+        self.assertEqual(ex.env.vin.press.call_args.args, ("Return", 1))
 
     def test_act_when_i_stop_holds_actions_until_the_mic_is_off(self):
         seq = Seq(state(hold=True), state(hold=True), state(active=False, hold=True))
         ex = executor(seq)
         ex.do("key", {"combo": "Return"})
         self.assertGreaterEqual(seq.polls, 3)
-        ex.env.vin.press.assert_called_with("Return", 1)
+        self.assertEqual(ex.env.vin.press.call_args.args, ("Return", 1))
 
     def test_held_action_is_dropped_when_they_said_more(self):
         seq = Seq(state(hold=True), state(active=False, unread=True, hold=True))

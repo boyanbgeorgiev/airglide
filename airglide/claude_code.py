@@ -20,10 +20,11 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from . import plat
-from .agent import SESSION_IDLE, request_context, system_prompt
+from .agent import SESSION_IDLE, Withdrawn, request_context, system_prompt
 from .config import DATA_DIR
 
 def code_system(settings) -> str:
@@ -37,6 +38,8 @@ def _for_code(text: str) -> str:
     ) + ("\n\nCoordinates are pixels in the latest screenshot; take one before clicking by position. "
          "When you already know the next few actions, do them in one call with steps. To see the result "
          "of an action, pass screenshot_after to it instead of calling screenshot separately.")
+
+STOP_WAIT = 2.0      # seconds for Claude Code to stop by itself before its process is ended
 
 # Two levels: quick requests think little; tasks with a goal think more and keep their
 # conversation much longer (Claude Code compacts it by itself), so "continue" carries on.
@@ -89,7 +92,7 @@ def logged_in() -> bool:
     return _keychain[1]
 
 
-class CodeAgent:
+class CodeAgent(Withdrawn):
     no_thinking_flags = False   # this Claude Code does not know --thinking (an older version)
 
     def __init__(self, settings, target_info, level: str = "quick"):
@@ -112,6 +115,9 @@ class CodeAgent:
         self.taken = 0           # of those, how many Claude Code has taken in
         self.fresh = True        # the process has had no request yet: give it the history
         self.actions: list[str] = []   # what the last run did, in brief
+        self.running: dict[str, str] = {}   # steps that have not come back yet: tool_use id -> what it does
+        self.broken = ""         # the step the person's stop came in the middle of
+        self.conv = ""           # which conversation this is, for the history
         self.workdir = DATA_DIR / "claude-work"
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.mcp_file = self.workdir / "mcp.json"
@@ -158,6 +164,7 @@ class CodeAgent:
         self.proc = proc
         self.shots = 0
         self.fresh = True
+        self.broken, self.conv = "", uuid.uuid4().hex[:8]
 
     def _kill(self) -> None:
         if self.proc and self.proc.poll() is None:
@@ -223,6 +230,9 @@ class CodeAgent:
         if not claude_path():
             return "Не намирам Claude Code (командата claude). Инсталирай го или избери API ключ в Настройки."
         self.cancel.clear()
+        self.actions = []
+        if self.called_off and self.called_off():     # before it got here
+            return "Спрях."
         lv = LEVELS[self.level]
         for attempt in range(2):
             with self.lock:
@@ -235,8 +245,9 @@ class CodeAgent:
                 with self.turn_lock:
                     try:
                         ctx = request_context(self.target_info(), self.fresh,
-                                              since=0.0 if self.fresh else self.last_request)
-                        self._write(proc, f"{ctx}\n{request}")
+                                              since=0.0 if self.fresh else self.last_request, conv=self.conv)
+                        back = self.taken_back() + self._broken_off()
+                        self._write(proc, f"{ctx}\n{'' if self.fresh else back}{request}")
                     except (BrokenPipeError, OSError):
                         self._kill()
                         return "Claude Code спря неочаквано. Опитай пак."
@@ -254,6 +265,48 @@ class CodeAgent:
             CodeAgent.no_thinking_flags = True   # an older Claude Code: once more without them
         return "Claude Code спря неочаквано. Опитай пак."
 
+    def _broken_off(self) -> str:
+        """Claude Code writes down a step that was stopped as "rejected, not done". It may well have been."""
+        step, self.broken = self.broken, ""
+        return (f"(The person stopped you in the middle of this step: {step}. Its result says that it was rejected, "
+                "which is not so: it may have been done, all of it or a part. Look before you do any of it again.)\n"
+                if step else "")
+
+    def _interrupt(self, gen: int) -> bool:
+        """Stop what it is doing but keep the conversation. True when it has stopped."""
+        with self.turn_lock:
+            self.in_turn = False                 # nothing more goes into this request
+            proc = self.proc
+            # A piece it has not read yet would start a new turn by itself after the stop. (It says that it
+            # has read the request itself only with its first words, after the first thinking.)
+            if proc is None or proc.poll() is not None or max(self.taken, 1) < self.sent:
+                return False
+            try:
+                proc.stdin.write(json.dumps({"type": "control_request", "request_id": f"stop-{time.time():.3f}",
+                                             "request": {"subtype": "interrupt"}}) + "\n")
+                proc.stdin.flush()
+            except (BrokenPipeError, OSError, ValueError):
+                return False
+        end = time.time() + STOP_WAIT
+        while (left := end - time.time()) > 0:
+            try:
+                ev_gen, line = self.events.get(timeout=left)
+            except queue.Empty:
+                break
+            if ev_gen != gen:
+                continue
+            if line is None:
+                return False
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if ev.get("type") == "result":
+                return True
+            if ev.get("type") == "user" and ev.get("isReplay"):
+                self.taken += 1
+        return False
+
     def _trace(self, kind: str, text: str) -> None:
         if self.on_trace and text:
             try:
@@ -264,13 +317,18 @@ class CodeAgent:
     def _read(self, gen: int, status, on_answer) -> str:
         status("Мисля…")
         texts: list[str] = []
+        self.running = {}
         tools: dict[str, str] = {}   # tool_use id -> tool name, to label the results
         while True:
             if self.cancel.is_set():
-                # Stopping mid-task: end this process; a fresh one starts in the background.
-                with self.lock:
-                    self._kill()
-                self._rewarm()
+                # The conversation stays, so that "продължи" goes on from here. If Claude Code does not
+                # stop at once, its process is ended; a fresh one starts in the background.
+                if not self._interrupt(gen):
+                    with self.lock:
+                        self._kill()
+                    self._rewarm()
+                else:
+                    self.broken = "; ".join(self.running.values())[:600]
                 self.last_used = time.time()
                 return "Спрях."
             try:
@@ -299,6 +357,7 @@ class CodeAgent:
             elif kind == "user":
                 for block in (ev.get("message") or {}).get("content") or []:
                     if isinstance(block, dict) and block.get("type") == "tool_result":
+                        self.running.pop(block.get("tool_use_id"), None)
                         self._trace_result(tools.get(block.get("tool_use_id"), ""), block)
             elif kind == "assistant":
                 for block in (ev.get("message") or {}).get("content") or []:
@@ -316,7 +375,10 @@ class CodeAgent:
                             self.actions.append(b)
                         if short == "screenshot":
                             self.shots += 1
-                        self._trace("tool", describe(short, block.get("input") or {}))
+                        what = describe(short, block.get("input") or {})
+                        if short not in ("screenshot", "zoom"):       # nothing was changed by looking
+                            self.running[block.get("id", "")] = what
+                        self._trace("tool", what)
                         status(STATUS_FOR_TOOL.get(short, "Работя…"))
             elif kind == "result":
                 self.last_used = time.time()

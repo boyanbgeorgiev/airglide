@@ -120,39 +120,87 @@ def _mac_capture() -> Image.Image:
             pass
 
 
-_kwin_shots = True   # False once KWin has said no: then spectacle every time
+KWIN_NO = ("NoAuthorized", "AccessDenied", "UnknownMethod")   # answers that mean "not this program"
+KWIN_AGAIN = 60.0          # seconds after such a "no" before this process asks KWin again
+_kwin_later = 0.0
+way = ""                   # how the last picture was taken: "kwin", "helper", "spectacle" or "mac"
+
+
+def _from_kwin(bus) -> tuple[int, int, int, bytes] | None:
+    """(width, height, stride, BGRA bytes) of the whole desktop."""
+    import dbus
+    obj = bus.get_object("org.kde.KWin", "/org/kde/KWin/ScreenShot2", introspect=False)
+    r, w = os.pipe()
+    with os.fdopen(r, "rb") as f:
+        try:
+            # The signature in full: without it dbus-python asks KWin first, and when KWin is too busy
+            # to say, it guesses "a{sb}" and gets "no such method".
+            meta = obj.CaptureWorkspace({"native-resolution": True}, dbus.types.UnixFd(w), signature="a{sv}h",
+                                        dbus_interface="org.kde.KWin.ScreenShot2", timeout=10)
+        finally:
+            os.close(w)
+        data = f.read()
+    width, height, stride = int(meta["width"]), int(meta["height"]), int(meta["stride"])
+    if int(meta.get("format", 6)) not in (4, 5, 6) or len(data) < stride * height:   # QImage RGB32 / ARGB32(_Premultiplied)
+        return None
+    return width, height, stride, data
+
+
+def _picture(got) -> Image.Image | None:
+    return got and Image.frombuffer("RGBA", got[:2], got[3], "raw", "BGRA", got[2], 1)
 
 
 def kwin_capture() -> Image.Image | None:
-    """The whole desktop straight from KWin (~0.05 s instead of ~1.5 s for spectacle).
+    """The whole desktop straight from KWin (~0.1 s; spectacle takes 1.5 s, or 6-7 s on a busy computer).
 
     KWin only allows this for programs whose .desktop file lists the interface; install.sh adds
     one for Airglide's own copy of the Python interpreter (airglide-python).
     """
-    global _kwin_shots
-    if not _kwin_shots:
+    global _kwin_later
+    if time.monotonic() < _kwin_later:
         return None
     try:
         import dbus
-        bus = dbus.SessionBus()
-        obj = bus.get_object("org.kde.KWin", "/org/kde/KWin/ScreenShot2")
-        r, w = os.pipe()
-        try:
-            meta = obj.CaptureWorkspace({"native-resolution": dbus.Boolean(True)}, dbus.types.UnixFd(w),
-                                        dbus_interface="org.kde.KWin.ScreenShot2", timeout=10)
-        finally:
-            os.close(w)
-        with os.fdopen(r, "rb") as f:
-            data = f.read()
-        width, height, stride = int(meta["width"]), int(meta["height"]), int(meta["stride"])
-        fmt = int(meta.get("format", 6))
-        if fmt not in (4, 5, 6) or len(data) < stride * height:   # QImage RGB32 / ARGB32(_Premultiplied)
-            return None
-        return Image.frombuffer("RGBA", (width, height), data, "raw", "BGRA", stride, 1)
+        return _picture(_from_kwin(dbus.SessionBus()))
     except Exception as e:
-        if "NoAuthorized" in str(e) or "AccessDenied" in str(e) or "UnknownMethod" in str(e):
-            _kwin_shots = False
+        if any(x in str(e) for x in KWIN_NO):
+            _kwin_later = time.monotonic() + KWIN_AGAIN
+            print(f"screenshots: KWin said no to this process ({str(e)[:120]})", file=sys.stderr, flush=True)
         return None
+
+
+def _helper() -> str:
+    """The interpreter KWin takes pictures for."""
+    p = Path(sys.prefix) / "bin" / "airglide-python"
+    return str(p) if p.exists() else ""
+
+
+_helper_later = 0.0
+
+
+def helper_capture() -> Image.Image | None:
+    """The same picture taken by a new process, ~0.3 s. KWin knows a program by its file, so it
+    refuses one that has been running since before an update replaced that file."""
+    global _helper_later
+    exe = _helper()
+    if not exe or time.monotonic() < _helper_later:
+        return None
+    for again in (False, True):
+        try:
+            r = subprocess.run([exe, "-m", "airglide.desktop"], capture_output=True, timeout=12,
+                               env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)})
+            head, _, data = r.stdout.partition(b"\n")
+            if r.returncode == 0 and data:
+                w, h, stride = map(int, head.split())
+                return _picture((w, h, stride, data))
+            if again or not any(x.encode() in r.stderr for x in KWIN_NO) or not shutil.which("kbuildsycoca6"):
+                break
+            subprocess.run(["kbuildsycoca6"], capture_output=True, timeout=20)   # KWin finds the .desktop file through it
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+    _helper_later = time.monotonic() + KWIN_AGAIN
+    print("screenshots: only spectacle works, which is slow", file=sys.stderr, flush=True)
+    return None
 
 
 def _spectacle() -> Image.Image:
@@ -172,9 +220,15 @@ def _spectacle() -> Image.Image:
 
 
 def capture() -> Image.Image:
+    global way
     if MAC:
+        way = "mac"
         return _mac_capture()
-    return kwin_capture() or _spectacle()
+    for way, take in (("kwin", kwin_capture), ("helper", helper_capture)):
+        if (img := take()) is not None:
+            return img
+    way = "spectacle"
+    return _spectacle()
 
 
 def screenshot(desktop_w: int, desktop_h: int, max_tokens: int = MAX_TOKENS, max_edge: int = MAX_EDGE) -> Shot:
@@ -482,7 +536,7 @@ def normalize_url(url: str) -> str:
     return "https://www.google.com/search?q=" + quote_plus(url)
 
 
-def open_url(url: str, timeout: float = 6.0) -> dict | None:
+def open_url(url: str, timeout: float = 6.0, stop=None) -> dict | None:
     """Open an address in a new tab of the default browser (Zen) and bring it to the front."""
     url = normalize_url(url)
     browser = default_browser_name() or "zen-browser"
@@ -501,9 +555,9 @@ def open_url(url: str, timeout: float = 6.0) -> dict | None:
     while time.time() < end:
         time.sleep(0.4)
         w = browser_window()
-        if w:
+        if w or (stop is not None and stop.is_set()):
             break
-    if w:
+    if w and not (stop is not None and stop.is_set()):
         kwin.activate(w["id"])
     return w
 
@@ -542,9 +596,10 @@ def find_window(query: str, allow_protected: bool = False) -> dict | None:
     return by_title[0] if by_title else None
 
 
-def wait_for_window(query: str, timeout: float = 8.0) -> dict | None:
+def wait_for_window(query: str, timeout: float = 8.0, stop=None) -> dict | None:
+    """stop: an event that ends the waiting (None then: the window is not to be brought to the front)."""
     end = time.time() + timeout
-    while time.time() < end:
+    while time.time() < end and not (stop is not None and stop.is_set()):
         w = find_window(query)
         if w:
             return w
@@ -577,3 +632,11 @@ def paste_text(vin, text: str, target: dict | None) -> None:
     time.sleep(0.25)
     if previous is not None:
         clipboard_set(previous)
+
+
+if __name__ == "__main__":        # helper_capture()
+    import dbus
+    got = _from_kwin(dbus.SessionBus())
+    if got is None:
+        sys.exit("KWin sent a picture in a format it does not know")
+    sys.stdout.buffer.write(b"%d %d %d\n" % got[:3] + got[3])

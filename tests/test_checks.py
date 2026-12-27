@@ -30,7 +30,8 @@ class Case(unittest.TestCase):
                 (config, "get_api_key", lambda: self.api), (k, "online", lambda: True),
                 (k, "ask_groq", lambda key: .31), (k, "ask_cloudflare", lambda a, t: .8),
                 (k, "ask_anthropic", lambda key: .2), (claude_code, "claude_path", lambda: "/bin/claude"),
-                (claude_code, "logged_in", lambda: True), (plat, "MAC", False)):
+                (claude_code, "logged_in", lambda: True), (plat, "MAC", False), (k, "have_model", lambda size: False),
+                (desktop, "helper_capture", lambda: None)):
             p = mock.patch.object(target, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -133,7 +134,6 @@ class Hearing(Case):
     def test_local_model(self):
         self.good(k.check_offline(host()), "small")
         h = host(model=None)
-        self.patch(k, "have_model", lambda size: False)
         self.assertEqual(k.check_offline(h).state, "wait")   # its turn has not come
         with h.listener._model_lock:
             self.assertIn("480 MB", k.check_offline(h).fact)
@@ -141,6 +141,9 @@ class Hearing(Case):
         self.problem(k.check_offline(h), "warn", "load")
         h.listener.cloud = None
         self.assertEqual(k.check_offline(h).state, "bad")
+        # On the disk is enough while the cloud answers: it stays out of memory until it is needed.
+        self.patch(k, "have_model", lambda size: True)
+        self.good(k.check_offline(host(model=None)), "ако облакът не отговори")
 
     def test_voice(self):
         self.patch(voice, "has_profile", lambda: False)
@@ -215,6 +218,11 @@ class Desktop(Case):
         self.patch(desktop, "kwin_capture", lambda: None)
         self.patch(desktop, "capture", lambda: object())
         self.good(k.check_screen(host()), "Spectacle")
+        self.patch(desktop, "helper_capture", lambda: object())
+        self.good(k.check_screen(host()), "през KWin")
+        self.patch(desktop, "helper_capture", lambda: None)
+        self.patch(desktop, "capture", lambda: time.sleep(1.05))
+        self.problem(k.check_screen(host()), "warn", "retry")
 
         def missing():
             raise FileNotFoundError("spectacle")

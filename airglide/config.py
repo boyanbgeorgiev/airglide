@@ -18,6 +18,12 @@ CLOUDFLARE_USER = "cloudflare-ai-token"
 SETTINGS_VERSION = 3
 
 
+def keep_private() -> None:
+    """The history and the recordings are for this person's account only."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    DATA_DIR.chmod(0o700)
+
+
 @dataclass
 class Settings:
     backend: str = ""                # "subscription" (Claude Code), "api" (API key), "" = pick

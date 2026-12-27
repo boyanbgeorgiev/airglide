@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import queue
 import sys
 import threading
 import traceback
@@ -178,18 +179,40 @@ def main() -> None:
             sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
-    ex = None
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except ValueError:
-            continue
+    # Messages are read while a tool works, so that "stop" reaches it: the person's „Спри“ comes as
+    # notifications/cancelled, or as the end of the input when Claude Code itself is gone.
+    todo: queue.Queue = queue.Queue()
+    now: dict = {"id": None, "ex": None}
+    gone: set = set()                       # calls taken back
+    lock = threading.Lock()
+
+    def read():
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if msg.get("method") == "notifications/cancelled":
+                with lock:
+                    mid = (msg.get("params") or {}).get("requestId")
+                    gone.add(mid)
+                    if now["ex"] is not None and mid == now["id"]:
+                        now["ex"].cancel.set()
+            elif msg.get("id") is not None:
+                todo.put(msg)               # other notifications need nothing
+        with lock:
+            gone.add(None)
+            if now["ex"] is not None:
+                now["ex"].cancel.set()
+        todo.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    ex, request = None, None
+    while (msg := todo.get()) is not None:
         method, mid = msg.get("method"), msg.get("id")
-        if mid is None:
-            continue  # notifications
         if method == "initialize":
             version = (msg.get("params") or {}).get("protocolVersion", "2025-06-18")
             send({"jsonrpc": "2.0", "id": mid, "result": {
@@ -205,7 +228,19 @@ def main() -> None:
             else:                      # „Питай, преди да изпратя…“ may have been switched meanwhile
                 from .config import Settings
                 ex.confirm_risky = Settings.load().confirm_risky
-            send({"jsonrpc": "2.0", "id": mid, "result": call(ex, params.get("name", ""), params.get("arguments") or {})})
+            with lock:
+                if None in gone:            # nobody waits for this any more
+                    break
+                if mid in gone:
+                    continue
+                now.update(id=mid, ex=ex)
+                ex.cancel.clear()
+            if (r := ex._request()) != request:     # a "yes" is good for the request it was given in
+                ex.confirmed, request = False, r
+            result = call(ex, params.get("name", ""), params.get("arguments") or {})
+            with lock:
+                now.update(id=None)
+            send({"jsonrpc": "2.0", "id": mid, "result": result})
         elif method == "ping":
             send({"jsonrpc": "2.0", "id": mid, "result": {}})
         else:

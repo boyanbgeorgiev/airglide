@@ -113,24 +113,27 @@ class VirtualInput:
             self._key(c, False, flags)
             flags &= ~FLAGS.get(c, 0)
 
-    def press(self, combo: str, repeat: int = 1) -> None:
+    # stop: an event that ends it early, always with the keys up again.
+    def press(self, combo: str, repeat: int = 1, stop: threading.Event | None = None) -> None:
         name = combo.strip().lower()
         with self.lock:
             for _ in range(max(1, repeat)):
+                if stop is not None and stop.is_set():
+                    return
                 if name in MEDIA:
                     _media(MEDIA[name])
                 else:
                     self._combo(parse_combo(combo))
                 time.sleep(0.03)
 
-    def hold(self, combo: str, seconds: float) -> None:
+    def hold(self, combo: str, seconds: float, stop: threading.Event | None = None) -> None:
         codes = parse_combo(combo)
         with self.lock:
             flags = self.flags
             for c in codes:
                 flags |= FLAGS.get(c, 0)
                 self._key(c, True, flags)
-            time.sleep(min(seconds, 30))
+            (stop or threading.Event()).wait(min(seconds, 30))
             for c in reversed(codes):
                 self._key(c, False, flags)
                 flags &= ~FLAGS.get(c, 0)
@@ -223,13 +226,15 @@ class VirtualInput:
             self.modifiers_up(held)
 
     def scroll(self, direction: str, amount: int = 3, x: float | None = None, y: float | None = None,
-               mods: str | None = None) -> None:
+               mods: str | None = None, stop: threading.Event | None = None) -> None:
         if x is not None and y is not None:
             self.glide(x, y)
         dy, dx = {"up": (1, 0), "down": (-1, 0), "left": (0, 1), "right": (0, -1)}[direction]
         with self.lock:
             held = self.modifiers_down(mods)
             for _ in range(max(1, min(amount, 50))):
+                if stop is not None and stop.is_set():
+                    break
                 ev = Quartz.CGEventCreateScrollWheelEvent(None, Quartz.kCGScrollEventUnitLine, 2, dy * 3, dx * 3)
                 if self.flags:
                     Quartz.CGEventSetFlags(ev, self.flags)

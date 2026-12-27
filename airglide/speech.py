@@ -8,6 +8,7 @@ talking. Recording ends when they stop it, or after a few seconds of quiet.
 from __future__ import annotations
 
 import array
+import difflib
 import io
 import math
 import os
@@ -37,7 +38,9 @@ MIXED_STYLE = ("Добре, Airglide, скролни надолу, още мал
 BYTES_PER_SEC = RATE * 2
 
 HALLUCINATIONS = re.compile(
-    r"(?i)\W*(thank you|thanks for watching|субтитри.*|абонирайте се.*|благодаря за гледането.*)?\W*")
+    r"(?i)\W*(thank you|thanks for watching|субтитри.*|абонирайте се.*|благодаря за гледането.*|"
+    r"благодаря ви( много)?)?\W*")
+THANKS = re.compile(r"(?i)\W*благодаря ви( много)?\W*")
 # Sentences Whisper invents from video subtitles; removed wherever they appear in a phrase.
 INVENTED = re.compile(
     r"(?i)(благодаря( ви)?( много)?,? (за гледането|за вниманието|че гледахте|че ни гледахте)[^.!?]*[.!?]?"
@@ -104,6 +107,17 @@ def _clean(text: str) -> str:
     return "" if HALLUCINATIONS.fullmatch(text) else text
 
 
+def _words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", (text or "").lower()))
+
+
+def is_echo(text: str, said: str) -> bool:
+    """Whisper gave back its own prompt or the phrase before (it does that on noise), not new words."""
+    t = _words(text)
+    return len(t.split()) >= 3 and (t in _words(MIXED_STYLE) or t in _words(BULGARIAN_ANCHOR)
+                                    or _words(said).endswith(t))
+
+
 def engine_label(engine: str) -> str:
     """'groq/whisper-large-v3' -> 'Groq · large-v3'; 'local:small' -> 'локален · small'."""
     if engine.startswith("local:"):
@@ -135,12 +149,12 @@ class CloudflareTranscriber:
     def next_model(self) -> str:
         return self.last_model
 
-    def warm(self) -> None:
-        """Open the connection ahead of time (any answer will do)."""
+    def warm(self) -> bool:
+        """Open the connection ahead of time (any answer will do). Did it answer?"""
         try:
-            self._http.get("https://api.cloudflare.com/client/v4/user/tokens/verify", timeout=5.0)
+            return self._http.get("https://api.cloudflare.com/client/v4/user/tokens/verify", timeout=5.0).status_code < 500
         except Exception:
-            pass
+            return False
 
     def __call__(self, pcm: bytes, prompt: str = "") -> str:
         import base64
@@ -182,10 +196,8 @@ class CloudChain:
     def wait_time(self) -> float:
         return min(self._wait(p) for p in self.providers)
 
-    def warm(self) -> None:
-        for p in self.providers:
-            if hasattr(p, "warm"):
-                p.warm()
+    def warm(self) -> bool:
+        return any([p.warm() for p in self.providers if hasattr(p, "warm")])
 
     def next_model(self) -> str:
         """The service the next phrase will most likely go to."""
@@ -225,12 +237,12 @@ class GroqTranscriber:
         self._http = httpx.Client(timeout=httpx.Timeout(20.0, connect=5.0),
                                   headers={"Authorization": f"Bearer {api_key}"})
 
-    def warm(self) -> None:
-        """Open the connection ahead of time so the first phrase doesn't pay for it."""
+    def warm(self) -> bool:
+        """Open the connection ahead of time so the first phrase doesn't pay for it. Will it work?"""
         try:
-            self._http.get("https://api.groq.com/openai/v1/models", timeout=5.0)
+            return self._http.get("https://api.groq.com/openai/v1/models", timeout=5.0).status_code == 200
         except Exception:
-            pass
+            return False
 
     def next_model(self) -> str:
         now = time.time()
@@ -294,6 +306,38 @@ def mic_command() -> list[str]:
     return ["arecord", "-q", "-f", "S16_LE", "-r", str(RATE), "-c", "1", "-t", "raw", "-"]
 
 
+def background(level: float | None, rms: float, judged: bool = True) -> float:
+    """The level of the background after one more 0.1 s of sound: it falls at once when it gets quiet
+    (after a loud noise, quiet speech would count as background for seconds), and rises slowly, or
+    long speech would become the background.
+
+    judged: whose voice it is gets told apart (voice.WhoTalks). Otherwise the short dips of an uneven
+    noise must not pull it down, or the noise after each of them would keep the microphone on."""
+    if level is None:
+        return min(rms, 600.0)
+    if rms < level:
+        return level * .25 + rms * .75 if judged or rms < level / 8 else level * .7 + rms * .3
+    return level + (rms - level) * .005
+
+
+class Dictation:
+    """One turn of the microphone. What is left of a cancelled one is still being recognised when the
+    next has begun: it has its own state, so its words and its counting stay out of the next."""
+
+    def __init__(self):
+        self.discard = False
+        self.put = self.done = 0        # phrases cut / phrases recognised (or skipped)
+        self._lock = threading.Lock()
+
+    def finished(self, phrases: int) -> None:
+        with self._lock:
+            self.done += phrases
+
+    @property
+    def waiting(self) -> bool:
+        return self.put > self.done
+
+
 class Listener:
     def __init__(self, model_size: str = "small", language: str = "", cloud=None):
         self.model_size = model_size
@@ -307,39 +351,78 @@ class Listener:
         self.engine = ""            # what recognised the last phrase: "groq/<model>", "cloudflare/<model>" or "local:<size>"
         self.last_voice = 0.0       # when speech was last heard (time.time())
         self.mid_phrase = False     # speech recorded but not yet cut into a phrase
-        self._put = self._done = 0  # phrases cut / phrases recognised (or skipped)
+        self._now = Dictation()
         self.closing: tuple | None = None   # (when the mic closes if it stays quiet, how long it waits,
         #   why: "quiet", "unfinished" (mid-thought: waits longer), "follow" (nobody has spoken yet))
         self._model = None
-        self._model_lock = threading.Lock()
+        self._model_lock = threading.Lock()     # held while it is being downloaded or loaded
+        self.load_error = ""        # why the local model did not load, if it did not
+        self._model_used = 0.0      # when the local model was last needed (time.time())
         self._stop = threading.Event()
-        self._discard = False
 
     # Loading takes a few seconds (and downloads the model the first time).
     def load(self) -> None:
         with self._model_lock:
-            if self._model is None:
-                from faster_whisper import WhisperModel
-                self._model = WhisperModel(self.model_size, device="cpu", compute_type="int8",
-                                           cpu_threads=max(2, (os.cpu_count() or 4) - 1))
+            self._model_used = time.time()
+            if self._model is not None:
+                return
+            from faster_whisper import WhisperModel
+            how = dict(device="cpu", compute_type="int8", cpu_threads=max(2, (os.cpu_count() or 4) - 1))
+            self.load_error = ""
+            try:
+                try:    # from the disk, without a word to the internet: it may be just what does not work now
+                    self._model = WhisperModel(self.model_size, local_files_only=True, **how)
+                except Exception:       # not there, or not whole
+                    self._model = WhisperModel(self.model_size, **how)
+            except Exception as e:
+                self.load_error = str(e) or type(e).__name__
+                raise
+
+    def fetch(self) -> None:
+        """Download the local model without loading it: ready for when the cloud does not answer."""
+        from faster_whisper import download_model
+        with self._model_lock:
+            download_model(self.model_size)
+
+    def unload(self, idle: float = 0.0) -> bool:
+        """Give the local model's memory back (about half a gigabyte) when it has not been needed for
+        `idle` seconds. It loads again by itself."""
+        if self._model is None or time.time() - self._model_used < idle or not self._model_lock.acquire(blocking=False):
+            return False
+        try:
+            self._model = None
+        finally:
+            self._model_lock.release()
+        import gc
+        gc.collect()
+        if sys.platform.startswith("linux"):
+            try:                    # the C library keeps most of it for itself unless it is asked
+                import ctypes
+                ctypes.CDLL(None).malloc_trim(0)
+            except (OSError, AttributeError):
+                pass
+        return True
 
     def stop(self, discard: bool = False) -> None:
         """End the dictation. discard=True throws away what wasn't handed over yet."""
-        self._discard = discard
+        self._now.discard = discard
         self._stop.set()
 
     def _local(self, pcm: bytes, prompt: str) -> str:
         import numpy as np
         self.load()
+        model = self._model
         samples = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-        segments, _ = self._model.transcribe(
+        segments, _ = model.transcribe(
             samples, language=self.language, beam_size=1, vad_filter=True,
             condition_on_previous_text=False,
             initial_prompt=(prompt[-200:] if prompt else
                             "Airglide, отвори, затвори, нов таб, open, close, new tab, Zen, Viber."),
             hotwords=(self.vocabulary[:200] or None),
         )
-        return " ".join(s.text.strip() for s in segments).strip()
+        text = " ".join(s.text.strip() for s in segments).strip()
+        self._model_used = time.time()
+        return text
 
     def _prompt(self, before: str) -> str:
         """Style + vocabulary + the end of what was already said (Whisper reads ~200 tokens)."""
@@ -353,6 +436,7 @@ class Listener:
         return " ".join(parts)
 
     def transcribe(self, pcm: bytes, prompt: str = "") -> str:
+        """prompt: what was said before this phrase in the same dictation."""
         text = None
         self.engine = ""
         if self.cloud:
@@ -363,13 +447,21 @@ class Listener:
                     again = self.cloud(pcm, BULGARIAN_ANCHOR + " " + self.vocabulary[:120])
                     if russian_score(again) < russian_score(text):
                         text = again
+                elif is_echo(text, prompt):
+                    # Its own prompt or the last phrase again: once more without them. What was really
+                    # said comes out much the same both times (the first spells the names better).
+                    again = self.cloud(pcm, self.vocabulary[:200])
+                    if (difflib.SequenceMatcher(None, _words(text), _words(again)).ratio() < .5
+                            and russian_score(again) <= russian_score(text)):     # Russian: it was speech
+                        text = "" if _words(again) in _words(self.vocabulary) else again
                 self.engine = getattr(self.cloud, "last_model", "") or "cloud"
             except Exception as e:
                 self.cloud_error = str(e) or type(e).__name__
         if text is None:
             text = self._local(pcm, prompt)
             self.engine = "local:" + str(self.model_size)
-        text = _clean(text)
+        thanks = THANKS.fullmatch(text or "") and prompt and self.voice_check
+        text = _clean(text) or (text.strip() if thanks else "")     # invented, unless their own voice said it
         if text and self.corrections:
             from .voice import apply
             text = apply(text, self.corrections)
@@ -389,7 +481,7 @@ class Listener:
     @property
     def recognising(self) -> bool:
         """Speech that has not yet come out as text (being spoken, cut or transcribed)."""
-        return self.mid_phrase or self._put > self._done
+        return self.mid_phrase or self._now.waiting
 
     def listen(self, on_level=None, on_phrase=None, silence_stop: float = 0.0,
                max_seconds: float = 3600.0, on_rejected=None, give_up: float = 0.0,
@@ -408,9 +500,9 @@ class Listener:
         Returns the whole text ('' if discarded or nothing was said).
         """
         self._stop.clear()
-        self._discard = False
+        this = self._now = Dictation()
         self.cloud_error = ""
-        self.last_voice, self.mid_phrase, self._put, self._done = time.time(), False, 0, 0
+        self.last_voice, self.mid_phrase = time.time(), False
         self.engine = ""   # a new dictation: show what it will use until a phrase says otherwise
         cmd = mic_command()
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -419,17 +511,15 @@ class Listener:
         spoken: list[bytes] = []
         jobs: queue.Queue = queue.Queue()
 
-        def keep(pcm: bytes) -> bool:
-            """Only their voice, when there is a voice profile."""
-            if not self.voice_check:
-                return True
-            try:
-                ok, score = self.voice_check.check(pcm, lenient=not give_up)
-            except Exception:
-                return True
-            if not ok and on_rejected:
+        def rejected(score: float):
+            this.finished(1)
+            if on_rejected and not this.discard:
                 on_rejected(score)
-            return ok
+
+        who = None              # tells their voice from others', when there is a voice profile
+        if self.voice_check:
+            from .voice import WhoTalks
+            who = WhoTalks(self.voice_check, lenient=not give_up, accepted=jobs.put, rejected=rejected)
 
         def worker():
             done = False
@@ -437,15 +527,10 @@ class Listener:
                 pcm = jobs.get()
                 if pcm is None:
                     return
-                got = 1
-                spoken.append(pcm)
-                batch = [pcm] if keep(pcm) else []
-                if not batch:
-                    self._done += got
-                    continue
+                batch = [pcm]
                 if self.cloud:
                     # Keep under Groq's request rate: phrases that come meanwhile go together.
-                    while not self._discard and (wait := self.cloud.wait_time()) > 0:
+                    while not this.discard and (wait := self.cloud.wait_time()) > 0:
                         try:
                             nxt = jobs.get(timeout=min(wait, 1.0))
                         except queue.Empty:
@@ -453,11 +538,8 @@ class Listener:
                         if nxt is None:
                             done = True
                             break
-                        got += 1
-                        spoken.append(nxt)
-                        if keep(nxt):
-                            batch.append(nxt)
-                if self._discard:
+                        batch.append(nxt)
+                if this.discard:
                     return
                 while not done:   # and whatever is already waiting
                     try:
@@ -467,30 +549,38 @@ class Listener:
                     if nxt is None:
                         done = True
                     else:
-                        got += 1
-                        spoken.append(nxt)
-                        if keep(nxt):
-                            batch.append(nxt)
+                        batch.append(nxt)
                 try:
                     t = self.transcribe(bytes(int(0.2 * BYTES_PER_SEC)).join(batch), " ".join(texts))
                 except Exception:
                     t = ""
-                if t and not self._discard:
+                if t and not this.discard:
                     texts.append(t)
                     if on_phrase:
                         on_phrase(t)
-                self._done += got
+                this.finished(len(batch))
 
         th = threading.Thread(target=worker, daemon=True)
         th.start()
 
-        phrase = bytearray()
+        from .voice import Phrase
+        phrase = Phrase()
         started = time.time()
         noise = None
         heard_any = False
         heard_in_phrase = False
         quiet_since = None
         last_loud = started
+
+        def cut(ph: Phrase, ended: float):
+            """A phrase is complete: to be recognised, if it is theirs."""
+            this.put += 1
+            spoken.append(bytes(ph.pcm))
+            if who:
+                who.cut(ph, ended)
+            else:
+                jobs.put(bytes(ph.pcm))
+
         # Read in a thread so stop() takes effect at once, even between audio chunks.
         chunks: queue.Queue = queue.Queue()
         threading.Thread(target=lambda: [chunks.put(d) for d in iter(lambda: proc.stdout.read(CHUNK * 2), b"")]
@@ -503,56 +593,61 @@ class Listener:
                     continue
                 if data is None:
                     break
-                phrase += data
                 samples = array.array("h", data)
                 rms = math.sqrt(sum(s * s for s in samples) / max(len(samples), 1))
-                # Follow the background level: drop quickly to quiet, rise only slowly with speech.
-                if noise is None:
-                    noise = min(rms, 600.0)
-                elif rms < noise:
-                    noise = noise * 0.7 + rms * 0.3
-                else:
-                    noise += (rms - noise) * 0.005
+                noise = background(noise, rms, judged=bool(who))
                 if on_level:
                     on_level(min(1.0, rms / 6000))
                 loud = rms > max(noise * 2.5, 500)
                 now = time.time()
+                phrase.add(data, loud, now)
                 if loud:
                     heard_any = heard_in_phrase = True
                     quiet_since = None
-                    last_loud = self.last_voice = now
+                    last_loud = now
                 elif quiet_since is None:
                     quiet_since = now
-                length = len(phrase) / BYTES_PER_SEC
+                length = phrase.seconds
                 need = PHRASE_PAUSE
-                if quick_first and self._put == 0 and length < QUICK_MAX:
+                if quick_first and this.put == 0 and length < QUICK_MAX:
                     need = quick_first
                 paused = quiet_since is not None and now - quiet_since >= need
+                if who and heard_in_phrase:
+                    who.heard(phrase, now)
                 if heard_in_phrase and length >= MIN_PHRASE and (paused or length >= MAX_PHRASE):
-                    self._put += 1
-                    jobs.put(bytes(phrase))
-                    phrase = bytearray()
+                    cut(phrase, last_loud)
+                    phrase = Phrase()
                     heard_in_phrase = False
+                elif heard_in_phrase and who and (parts := who.split(phrase, now)):
+                    cut(parts[0], now - parts[1].seconds)     # theirs; somebody else goes on talking
+                    phrase = parts[1]
                 elif not heard_in_phrase and length > 3.0:
-                    phrase = phrase[-int(0.5 * BYTES_PER_SEC):]  # keep a little lead-in only
-                self.mid_phrase = heard_in_phrase
-                quiet, closing = now - last_loud, None
-                if silence_stop and heard_any and quiet >= min(0.4, silence_stop):
+                    phrase = Phrase(phrase.piece(length - 0.5, length), [False] * 5)   # a little lead-in only
+                # Whose sound counts: while somebody else is talking, only what is known to be theirs.
+                other = bool(who and who.other)
+                spoke, spoke_at = (who.own_at > 0, who.own_at or started) if other else (heard_any, last_loud)
+                if spoke:
+                    self.last_voice = max(self.last_voice, spoke_at)
+                self.mid_phrase = heard_in_phrase and (not who or who.maybe_them(phrase))
+                quiet, closing, over = now - spoke_at, None, False
+                if silence_stop and spoke and quiet >= min(0.4, silence_stop):
                     so_far = " ".join(texts)
                     unsaid = sounds_unfinished(so_far) or bool(unfinished and _ask(unfinished, so_far))
                     total = max(long_pause, silence_stop) if unsaid else silence_stop
-                    closing = (last_loud + total, total, "unfinished" if unsaid else "quiet")
-                    if quiet >= silence_stop:
-                        thinking = self._put > self._done or heard_in_phrase or unsaid
-                        if not thinking or quiet >= max(long_pause, silence_stop):
-                            break   # they are done
-                elif give_up and not heard_any:
+                    closing = (spoke_at + total, total, "unfinished" if unsaid else "quiet")
+                    if quiet >= silence_stop:       # they are done, unless there is more to wait for
+                        over = (not (this.waiting or self.mid_phrase or unsaid)
+                                or quiet >= max(long_pause, silence_stop))
+                elif give_up and not spoke:
                     closing = (started + give_up, give_up, "follow")
-                self.closing = closing
-                if give_up and not heard_any and now - started >= give_up:
-                    break   # a follow-up nobody used
-                if silence_stop and not heard_any and now - started >= max(NOTHING_HEARD, silence_stop):
-                    break   # nobody is talking
+                if give_up and not spoke and now - started >= give_up:
+                    over = True     # a follow-up nobody used
+                if silence_stop and not spoke and now - started >= max(NOTHING_HEARD, silence_stop):
+                    over = True     # nobody is talking
+                hold = over and other and who.hold(phrase, now)
+                if over and not hold:
+                    break
+                self.closing = None if hold or (other and self.mid_phrase) else closing
         finally:
             self.closing = None
             proc.terminate()
@@ -560,15 +655,15 @@ class Listener:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if self._discard:
+        end = who.close if who else lambda: jobs.put(None)
+        if this.discard:
             self.mid_phrase = False
-            jobs.put(None)
+            end()
             return ""
         if heard_in_phrase:
-            self._put += 1
-            jobs.put(bytes(phrase))
+            cut(phrase, last_loud)
         self.mid_phrase = False
-        jobs.put(None)
+        end()
         th.join()
         if self.save_to and spoken:
             try:
@@ -601,12 +696,7 @@ def record_phrase(on_level=None, quiet: float = 1.3, max_seconds: float = 20.0,
                 break
             samples = array.array("h", data)
             rms = math.sqrt(sum(x * x for x in samples) / max(len(samples), 1))
-            if noise is None:
-                noise = min(rms, 600.0)
-            elif rms < noise:
-                noise = noise * 0.7 + rms * 0.3
-            else:
-                noise += (rms - noise) * 0.005
+            noise = background(noise, rms)
             if on_level:
                 on_level(min(1.0, rms / 6000))
             now = time.time()

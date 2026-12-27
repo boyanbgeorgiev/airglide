@@ -56,7 +56,7 @@ class Claude:
         self.go = threading.Event()
         self.in_turn, self.sent, self.taken, self.proc, self.last_used = False, 0, 0, None, time.time()
         self.on_trace = None
-        self.stopped = False
+        self.stopped, self.conv = False, level
 
     def run(self, text, status, on_answer=None):
         self.stopped, self.in_turn = False, True
@@ -308,6 +308,51 @@ class Flow(unittest.TestCase):
         self.wait(lambda: not self.ag.working)
         self.shows("note")
         self.assertEqual(self.bar.view.title, "Отказах")
+        self.assertEqual((ca.asked_as, ca.withdrawn), (d, d))          # its next message says it was taken back
+        self.assertFalse(hasattr(self.ag, "last_level"))               # „продължи“ is not about it
+
+    def test_the_end_of_a_cancelled_dictation_does_not_end_the_next(self):
+        self.ag.talk()
+        first = self.ag.rec_id
+        self.ag.cancel_dictation()
+        self.ag.talk()
+        self.assertNotEqual(self.ag.rec_id, first)
+        self.ag._on_phrase("старо", first)               # still being recognised when it was cancelled
+        self.ag._on_heard("", first)
+        self.assertTrue(self.ag.bar.listening)
+        self.assertEqual(self.ag.heard, [])
+        self.ag._on_heard("", self.ag.rec_id)
+        self.assertFalse(self.ag.bar.listening)
+
+    def test_stop_while_a_button_is_looked_for(self):
+        for found in ([mock.Mock()], []):
+            looking, go_on = threading.Event(), threading.Event()
+
+            def find(*_):
+                looking.set()
+                go_on.wait(5)
+                return found
+            with mock.patch("airglide.a11y.find", find), mock.patch("airglide.a11y.available", lambda: True), \
+                    mock.patch("airglide.a11y.press") as press:
+                self.ag.submit("натисни бутона Изпрати")
+                self.assertTrue(looking.wait(5))
+                self.ag.stop()
+                go_on.set()
+                self.wait(lambda: not self.ag.working)
+            press.assert_not_called()
+            self.assertEqual([ca.asked for ca in self.ag._agents.values()], [])
+
+    def test_a_stop_before_the_model_is_asked_is_kept(self):
+        ca = self.ag._code("quick")
+        self.ag.cur_id = 5
+        go = threading.Thread(target=lambda: self.ag._ask_model("x", "quick"), daemon=True)
+        go.start()
+        self.wait(lambda: ca.in_turn)
+        self.assertFalse(ca.called_off())
+        self.ag.cancel.set()
+        self.assertTrue(ca.called_off())
+        ca.stop()
+        go.join(5)
         self.assertEqual(history.entries(), [])
 
     def test_cancel_in_a_follow_up_brings_the_answer_back(self):

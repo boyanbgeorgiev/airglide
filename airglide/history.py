@@ -8,6 +8,7 @@ everything within a conversation the model already has.
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 
@@ -19,17 +20,117 @@ STEP_TEXT = {"result": 8000, "think": 3000, "say": 3000}   # longest text kept p
 _lock = threading.Lock()
 
 
+# What was typed or read on the way may hold passwords, codes and keys. Nobody needs them in the steps
+# later, so they are not written down there. (The request and the answer stay as they were said.)
+HIDDEN = "•••"
+KEYS = re.compile(r"\b(gsk_|sk-|ghp_|gho_|github_pat_|xox[abp]-|AIza|AKIA|eyJ)[\w\-.]{12,}")
+PASSWORD = r"(?:парола\w*|password|passcode|passphrase|passwd|пин код\w*|pin code)"
+NAMED = re.compile(rf"(?i)({PASSWORD}(?: (?:ти|ми|му|ѝ|им|for|за)\b(?: [\w.]+)?)?\W{{0,3}}(?:е|is)?\W{{1,3}})([^\s«»„“\"']{{4,64}})")
+ABOUT = re.compile(r"(?i)парол|passw|passcode|passphrase|\b(?:pin|пин|cvv|cvc|2fa|otp)\b|код за потвърждение|verification code")
+MAIL = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)*\.[^\W\d_]{2,}")
+ADDRESS = re.compile(r"\w+://\S+|www\.\S+|[\w-]+(\.[\w-]+)*\.[a-z]{2,}([/:?#]\S*)?"      # a site
+                     r"|(~|\.{1,2})?/\S*|[\w.-]+(/[\w.-]*)+"                                # a path
+                     r"|[\w-]+(\.[a-zA-Z]\w*)+")                                            # a file
+# «Пиша «…»» as the person reads it (it may be cut off), and type_text(…) in the short list
+SHOWN = re.compile(r"([^\W\d_][\w ]*) «([^«»]*)(»|$)")
+BRIEF = re.compile(r"^(\w+)(\()(.*)(\))$", re.S)
+TYPED = re.compile(r"\b(type_text|clipboard)\((\S{4,64})\)(?=[\s,.;]|$)|(?:Пиша|Клипборд) «([^\s«»]{4,64})»")
+TYPES = ("Пиша", "Клипборд", "type_text", "clipboard")
+
+
+def _looks_secret(v: str, digits: int = 6) -> bool:
+    v = v.strip().rstrip(".,;:!?…")
+    if v.isdigit():
+        return digits <= len(v) <= 8       # a code
+    if len(v) < 6 or re.search(r"\s", v) or MAIL.fullmatch(v) or ADDRESS.fullmatch(v):
+        return False
+    if not re.search(r"[^\W\d_]", v):
+        return False                       # a phone number, a date, a sum
+    return bool(re.search(r"\d", v) or len(v) >= 8 and re.search(r"[!@#$%^&*=+~?|\\<>]", v))
+
+
+def hide(text: str) -> str:
+    """A text without the secrets that can be told by their looks."""
+    text = KEYS.sub(lambda m: m[1] + HIDDEN, text)
+    text = NAMED.sub(lambda m: m[1] + HIDDEN if _looks_secret(m[2], 4) else m[0], text)
+    return TYPED.sub(lambda m: m[0].replace(m[2] or m[3], HIDDEN) if _looks_secret(m[2] or m[3]) else m[0], text)
+
+
+FIELD, MENTIONED = 2, 1
+
+
+class _Hider:
+    """The steps of one request, in their order: what is typed right after a password field was
+    pressed is a password whatever it looks like, and so is what follows an e-mail and a Tab. After
+    a thought that only mentions one, a single word is."""
+
+    def __init__(self, typed: set[str] = frozenset()):
+        self.here, self.thought = 0, ""     # FIELD, MENTIONED (in this thought) or neither
+        self.mail = False                   # an e-mail was typed last
+        self.typed = set(typed)             # all that was hidden where it was typed
+        self.spread: set[str] = set()       # and what is hidden everywhere else too
+
+    def _one(self, m) -> str:
+        do, v = m[1], (m[2] if m.re is SHOWN else m[3]).strip()
+        if do in TYPES and v:
+            mail = bool(MAIL.fullmatch(v))
+            plain, looks = mail or "://" in v, _looks_secret(v)
+            field = self.here == FIELD and not plain
+            word = self.here == MENTIONED and not plain and not re.search(r"\s", v)
+            before = any(v == t or v.endswith("…") and t.startswith(v[:-1]) for t in self.typed)
+            if field or word and v in self.thought or looks and (word or v.isdigit() or re.search(r"[^\w.-]", v)):
+                self.spread.add(v)
+            self.here, self.mail = self.here if plain else 0, mail
+            if field or word or looks or before:
+                self.typed.add(v)
+                return m[0].replace(v, HIDDEN)
+        elif do in ("Клавиш", "key"):
+            if self.mail and v.lower() == "tab":
+                self.here = FIELD
+        elif ABOUT.search(v):
+            self.here, self.mail = FIELD, False
+        elif do in ("Натискам", "click_element"):        # another field; the rest (scroll, open…) says nothing
+            self.here, self.mail = 0, False
+        return m[0]
+
+    def step(self, text: str, kind: str = "tool") -> str:
+        if kind == "tool":
+            text = (BRIEF if BRIEF.match(text) else SHOWN).sub(self._one, text)
+        elif kind in ("think", "say") and ABOUT.search(text) and self.here != FIELD:
+            self.here, self.thought = MENTIONED, text
+        return hide(text)
+
+    def all(self, texts: list[str]) -> list[str]:
+        """Also where it was said again (in a thought, in what a tool answered)."""
+        said = sorted((v for v in self.spread if len(v) >= 4), key=len, reverse=True)
+        if not said:
+            return texts
+        again = re.compile(r"(?<!\w)(?:" + "|".join(map(re.escape, said)) + r")(?!\w)")
+        return [again.sub(HIDDEN, t) for t in texts]
+
+
+def hide_all(steps: list[tuple[str, str]], did: list[str] = ()) -> tuple[list[str], list[str]]:
+    """(kind, text) of each step, and the short list of the same steps, without the secrets."""
+    h = _Hider()
+    texts = h.all([h.step(text, kind) for kind, text in steps])
+    short = _Hider(h.typed)
+    short.spread |= h.spread
+    return texts, short.all([short.step(a) for a in did])
+
+
 def add(request: str, reply: str, actions: list[str], app: str = "", steps: list | None = None,
-        level: str = "", seconds: float = 0.0, status: str = "", run: str = "") -> None:
+        level: str = "", seconds: float = 0.0, status: str = "", run: str = "", conv: str = "") -> None:
     """One finished request: what was asked, the answer in full, and every step (its thinking,
     what it said, each action, what T3 Code answered) for the history window.
 
     status: done, need (it waits for the person), stopped, failed ("" = done, as in old entries).
-    run: the id of a task another agent handed over (its report is in runs.folder(run))."""
-    entry = {"t": time.time(), "ask": request[:4000], "did": actions[:80], "reply": reply[:20000], "app": app}
+    run: the id of a task another agent handed over (its report is in runs.folder(run)).
+    conv: the model's conversation that did it, which needs no telling about it."""
+    steps = (steps or [])[-300:]
+    texts, did = hide_all([(st.get("k", ""), str(st.get("text", ""))) for st in steps], [str(a) for a in actions[:80]])
+    entry = {"t": time.time(), "ask": request[:4000], "did": did, "reply": reply[:20000], "app": app}
     if steps:
-        entry["steps"] = [dict(st, text=str(st.get("text", ""))[:STEP_TEXT.get(st.get("k"), 1000)])
-                          for st in steps[-300:]]
+        entry["steps"] = [dict(st, text=t[:STEP_TEXT.get(st.get("k"), 1000)]) for st, t in zip(steps, texts)]
     if level:
         entry["level"] = level
     if seconds:
@@ -38,6 +139,8 @@ def add(request: str, reply: str, actions: list[str], app: str = "", steps: list
         entry["status"] = status
     if run:
         entry["run"] = run
+    if conv:
+        entry["conv"] = conv
     with _lock:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         try:
@@ -130,13 +233,13 @@ def entries(limit: int = KEEP) -> list[dict]:
     return out[-limit:]
 
 
-def since(t: float, max_chars: int = 1500) -> str:
-    """Requests finished after time t (by the other conversation), one line each."""
+def since(t: float, max_chars: int = 1500, conv: str = "") -> str:
+    """Requests finished after time t, one line each, but not those of the conversation `conv`."""
     if not t:
         return ""
     lines = []
     for e in recent(10):
-        if e.get("t", 0) > t:
+        if e.get("t", 0) > t and not (conv and e.get("conv") == conv):
             did = ", ".join(e.get("did") or [])
             lines.append(f"- «{e['ask'][:200]}» → did: {did[:160] or 'nothing on screen'} → "
                          f"answered: {e['reply'][:200]}")

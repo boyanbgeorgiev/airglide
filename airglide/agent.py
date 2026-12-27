@@ -29,6 +29,8 @@ How to work:
 - Be quick: every extra step makes the person wait. Prefer open_url, open_app, switch_to_app and keyboard shortcuts over hunting with the mouse. To press a button, link, tab, menu item or checkbox, use click_element with its visible name: no screenshot needed. find_elements lists what a window shows by name. Take a screenshot when you need to see the screen (click_element found nothing, or something visual must be read or checked), and click by position then. Check a result only when it matters and the tool result doesn't already tell you.
 - To read what is on screen (a page, a chat answer, an email, a document), use read_text: it returns the text itself, whole_page also gets the parts scrolled out of view, so there is no need to scroll and screenshot to read. To read a T3 Code thread, use t3_read. Screenshots are for layout, pictures and where things are.
 - "This chat" / "тук" while T3 Code is in front means the thread open in its window: pass thread 'current' to t3_read, t3_send and t3_wait.
+- Which T3 Code thread: the one they name (a title, a project or a topic); otherwise the one this work came from or is about, going by this conversation, "Earlier:" and the project and last message laptop_context shows for each thread. Never simply the newest or the busiest one. If two fit equally well, take the one open in T3 Code now. Say in your reply which thread it went to.
+- "Give this to T3", "send it back as context", "прати го на T3": write one message the agent can work from without asking: what was done, the results and exact values, file paths and links, what is left or blocked. Collect it from this conversation; don't look everything up again.
 - Requests that are just questions (facts, maths, writing help) need no screenshot; answer directly.
 - The floating rounded card with a small wing or a microphone at its left (window title "Airglide", usually near the top of a screen, dark or light) is you: it shows your steps, the answer and buttons for the person (Спри, Да, Не, Готово). Never click or type into it, and never read its text as part of the app under it. If it covers what you need, work by name (click_element, read_text) or scroll.
 - Typing goes through the clipboard, so any language and symbols work.
@@ -105,7 +107,7 @@ CUSTOM_TOOLS = [
         "name": "t3_wait",
         "description": "Show a T3 Code thread to the person (it opens in the T3 Code app so they can watch) and wait until it has finished the work you gave it, then get the agent's final answer (or learn that it is waiting for the person's input). Use it after t3_start_task / t3_send whenever the rest of the request depends on the result, then carry on with the remaining steps yourself, using the answer (for example files it made). Blocks up to `minutes` (default 60); if the thread is still working after that, call it again.",
         "input_schema": {"type": "object", "properties": {
-            "thread": {"type": "string", "description": "Thread id from t3_start_task / t3_send, or its title"},
+            "thread": {"type": "string", "description": "Thread id from t3_start_task / t3_send, its title, or 'current' (open in T3 Code now)"},
             "minutes": {"type": "number", "description": "How long to wait at most, 1-60"}},
             "required": ["thread"], "additionalProperties": False},
         "strict": True,
@@ -114,7 +116,7 @@ CUSTOM_TOOLS = [
         "name": "t3_send",
         "description": "Send a follow-up message to an existing T3 Code thread (queued if it is busy). Use ONLY when the person explicitly asks to send something to the agent / that T3 Code thread. Simpler and safer than typing into its window for sending a message.",
         "input_schema": {"type": "object", "properties": {
-            "thread": {"type": "string", "description": "Thread title or id from laptop_context"},
+            "thread": {"type": "string", "description": "Thread title or id from laptop_context, or 'current' (the thread open in T3 Code now)"},
             "message": {"type": "string"}},
             "required": ["thread", "message"], "additionalProperties": False},
         "strict": True,
@@ -188,7 +190,7 @@ TOOLS = [{"type": "computer_toolset_20260801"},
          *[dict(t, description=fit(t["description"])) for t in CUSTOM_TOOLS]]
 
 
-def request_context(target: dict | None, fresh: bool = False, since: float = 0.0) -> str:
+def request_context(target: dict | None, fresh: bool = False, since: float = 0.0, conv: str = "") -> str:
     """The line before each request; a new conversation also gets the recent history, and one
     that sat idle while the other conversation (quick / deep) worked gets what happened meanwhile."""
     context = f"[{dt.datetime.now():%A %d %B %Y, %H:%M}"
@@ -202,7 +204,7 @@ def request_context(target: dict | None, fresh: bool = False, since: float = 0.0
             context = f"Earlier (recent requests, oldest first):\n{past}\n\n{context}"
     elif since:
         from . import history
-        meanwhile = history.since(since)
+        meanwhile = history.since(since, conv=conv)
         if meanwhile:
             context = f"Meanwhile (requests handled outside this conversation):\n{meanwhile}\n\n{context}"
     return context
@@ -214,7 +216,21 @@ class Session:
     last_used: float = 0.0
 
 
-class Agent:
+class Withdrawn:
+    """A message that the person took back (a cancelled dictation) stays in the conversation it went to:
+    the next one there says that nothing is to be done about it."""
+    asked_as = None         # which request (its number in the app) the next message belongs to
+    wrote = None            # the request of the last message
+    withdrawn = None        # the request that was taken back
+    called_off = None       # says whether the request to be run has been stopped already
+
+    def taken_back(self) -> str:
+        gone = self.withdrawn is not None and self.withdrawn == self.wrote
+        self.withdrawn, self.wrote = None, self.asked_as
+        return "(The person took back their last message, the one before this: do nothing about it.)\n" if gone else ""
+
+
+class Agent(Withdrawn):
     level = "quick"                # how much to think about this request: "quick", or more
 
     def __init__(self, settings, api_key: str, env: Env):
@@ -233,8 +249,13 @@ class Agent:
         return self.ex.cancel
 
     def reset(self) -> None:
+        from . import context
+        context._used.clear()       # the threads used "in this conversation"
         self.session = Session()
         self.ex.shots = 0
+
+    def stop(self) -> None:
+        self.ex.cancel.set()
 
     def forget(self) -> None:
         """New conversation without the earlier history."""
@@ -243,6 +264,9 @@ class Agent:
     def run(self, request: str) -> str:
         ex = self.ex
         ex.cancel.clear()
+        self.actions = []
+        if self.called_off and self.called_off():     # before it got here
+            return "Спрях."
         ex.confirmed = False
         ex.confirm_risky = self.settings.confirm_risky
         s = self.session
@@ -251,13 +275,14 @@ class Agent:
             s = self.session
         fresh = not s.messages
         s.last_used = time.time()
-        self.actions = []
         try:
             self.env.vin.pos = kwin.cursor()
         except Exception:
             pass
+        back = self.taken_back()         # each time: it also notes which request this one is
         s.messages.append({"role": "user",
-                           "content": f"{request_context(self.env.target_info(), fresh)}\n{request}"})
+                           "content": f"{request_context(self.env.target_info(), fresh)}\n"
+                                      f"{'' if fresh else back}{request}"})
 
         final = ""
         for _ in range(self.settings.max_steps):

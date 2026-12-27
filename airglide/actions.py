@@ -190,7 +190,8 @@ class Executor:
         if name == "open_url":
             self.t3_for = _NONE
             self.env.status("Отварям в Zen…")
-            w = desktop.open_url(args["url"])
+            w = desktop.open_url(args["url"], stop=self.cancel)
+            self.check()
             if not w:
                 raise ToolError("The browser did not open a window.")
             time.sleep(0.6)
@@ -293,6 +294,7 @@ class Executor:
             self.wait_for_dictation("sent to T3 Code")
             if self.confirm_risky and not self.env.confirm(f"Да {what} ({where}): „{args['message'][:140]}“?"):
                 return [("text", "declined")]
+            self.check()
             try:
                 if name == "t3_start_task":
                     return [("text", context.t3_start(args["project"], args["message"]))]
@@ -304,8 +306,10 @@ class Executor:
         into = None
         if name in ("type", "type_text", "key", "hold_key"):
             into = self._focus_for_input(args.get("window"))
+            self.check()
         if name in CLICKS or name == "click" or name in ("left_click_drag", "drag"):
             self._not_on_protected(name, args)
+            self.check()
         if name in CLICKS or name == "click":
             if name == "click":
                 btn = {"right": BTN_RIGHT, "middle": BTN_MIDDLE}.get(args.get("button", "left"), BTN_LEFT)
@@ -341,7 +345,8 @@ class Executor:
             x, y = self.xy(*coord) if coord else (None, None)
             direction = args.get("scroll_direction") or args.get("direction", "down")
             amount = int(args.get("scroll_amount", args.get("amount", 3)))
-            vin.scroll(direction, amount, x, y, mods=text or args.get("modifiers") or None)
+            vin.scroll(direction, amount, x, y, mods=text or args.get("modifiers") or None, stop=self.cancel)
+            self.check()
         elif name in ("type", "type_text"):
             self.env.status("Пиша…")
             desktop.paste_text(vin, text or "", into)
@@ -350,9 +355,12 @@ class Executor:
             if combo.lower().replace(" ", "") in RISKY_KEYS:
                 self.risky(f"Да натисна {combo}? Това може да затвори или изтрие нещо.")
             self.env.status(f"Натискам {combo}…")
-            vin.press(combo, int(args.get("repeat", 1)))
+            self.check()
+            vin.press(combo, int(args.get("repeat", 1)), stop=self.cancel)
+            self.check()
         elif name == "hold_key":
-            vin.hold(text or "", float(args.get("duration", 1)))
+            vin.hold(text or "", float(args.get("duration", 1)), stop=self.cancel)
+            self.check()
         else:
             raise ToolError(f"{name} is not supported here")
         time.sleep(0.15)
@@ -428,16 +436,21 @@ class Executor:
         if i >= len(found):
             raise ToolError(f"Only {len(found)} match(es) for '{name}'.")
         e = found[i]
+        self.check()                # „Спри“ while it was being looked for: nothing gets pressed
         if kwin.active_window() is None or kwin.active_window().get("id") != w["id"]:
             kwin.activate(w["id"])
             time.sleep(0.1)
         self.env.status(f"Натискам „{e.name[:40]}“…")
+        self.check()
         how = "pressed"
         if e.role in a11y.FIELDS:
             if not a11y.focus(e):
                 self.env.vin.click(e.x, e.y)
             how = "focused (type_text next)"
         elif not a11y.press(e):
+            if not a11y.in_window(e, w):
+                raise ToolError(f"{e.label()} is there, but scrolled out of view. Scroll to it (or type to filter), "
+                                "then try again.")
             self.env.vin.click(e.x, e.y)
             how = "clicked"
         time.sleep(0.15)
@@ -547,7 +560,9 @@ class Executor:
         if not app:
             raise ToolError(f"No installed app matches '{name}'.")
         desktop.launch(app)
-        w = desktop.wait_for_window(app.name, timeout=10) or desktop.wait_for_window(name, 2)
+        w = (desktop.wait_for_window(app.name, timeout=10, stop=self.cancel)
+             or desktop.wait_for_window(name, 2, stop=self.cancel))
+        self.check()
         if w:
             kwin.activate(w["id"])
             if desktop.is_protected(w):

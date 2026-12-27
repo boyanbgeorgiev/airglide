@@ -97,11 +97,10 @@ def send_command(name: str) -> bool:
         return False
 
 
-def run(js_body: str, timeout: float = 3.0, retries: int = 1):
+def run(js_body: str, timeout: float = 2.0, retries: int = 1):
     """Run JS in KWin. The body must call reply(value) exactly once; value is JSON-encoded.
 
-    KWin is sometimes too busy to answer within the timeout (seen during long tasks, while
-    screenshots are taken): then it is tried again with more time before giving up.
+    When there is no answer in time it is tried once more, with more time, before giving up.
     """
     for attempt in range(retries + 1):
         try:
@@ -115,32 +114,66 @@ def run(js_body: str, timeout: float = 3.0, retries: int = 1):
             time.sleep(0.2)
 
 
+SCRIPTING, SCRIPT = "org.kde.kwin.Scripting", "org.kde.kwin.Script"
+SOON = 0.3              # an answer normally takes 0.02-0.15 s
+CLASH_LASTS = 600.0     # after a clash of numbers, how long scripts are started the other way at once
+_turn = threading.Lock()   # one script at a time in this process
+_clash_until = 0.0
+
+
+def _launch(scripting, sid: int, answered: threading.Event) -> None:
+    """Start the script KWin just loaded as number `sid`.
+
+    KWin numbers a script by how many are loaded, so when an earlier one has been unloaded
+    meanwhile, the number can belong to a script that is still there. "Run number 5" then starts
+    that other one and ours never runs: every request failed for as long as the clash lasted
+    (minutes at a time). Scripting.start() runs whatever has been loaded and not started yet,
+    whatever its number, and leaves the running ones alone.
+    """
+    global _clash_until
+    if time.monotonic() >= _clash_until:
+        try:
+            _bus.get_object("org.kde.KWin", f"/Scripting/Script{sid}", introspect=False).run(dbus_interface=SCRIPT)
+            if answered.wait(SOON):
+                return
+        except dbus.DBusException:
+            pass            # nothing has that number
+        slow = True
+    else:
+        slow = False
+    scripting.start(dbus_interface=SCRIPTING)
+    if slow and answered.wait(SOON):
+        _clash_until = time.monotonic() + CLASH_LASTS
+
+
 def _run_once(js_body: str, timeout: float):
     start()
+    scripting = _bus.get_object("org.kde.KWin", "/Scripting", introspect=False)   # raises while KWin is away
     token = uuid.uuid4().hex
     ev = threading.Event()
     box: list = []
-    _waiters[token] = (ev, box)
     script = (
         "function reply(v){callDBus('%s','%s','%s','result','%s',JSON.stringify(v));}\n"
         "try {\n%s\n} catch (e) { reply({error: String(e)}); }\n"
     ) % (_bus.get_unique_name(), OBJ_PATH, IFACE, token, js_body)
     fd, path = tempfile.mkstemp(prefix="airglide-", suffix=".js")
     plugin = "airglide_" + token[:12]
+    _waiters[token] = (ev, box)
+    mine = _turn.acquire(timeout=1.0)      # a KWin that hangs must not hold the other threads up for long
     try:
         with os.fdopen(fd, "w") as f:
             f.write(script)
-        kwin = _bus.get_object("org.kde.KWin", "/Scripting")
-        sid = kwin.loadScript(path, plugin, dbus_interface="org.kde.kwin.Scripting", signature="ss")
-        script_obj = _bus.get_object("org.kde.KWin", f"/Scripting/Script{int(sid)}")
-        script_obj.run(dbus_interface="org.kde.kwin.Script")
-        ev.wait(timeout)
+        end = time.monotonic() + timeout
+        sid = int(scripting.loadScript(path, plugin, dbus_interface=SCRIPTING, signature="ss"))
+        _launch(scripting, sid, ev)
+        ev.wait(max(0.0, end - time.monotonic()))
     finally:
         try:
-            _bus.get_object("org.kde.KWin", "/Scripting").unloadScript(
-                plugin, dbus_interface="org.kde.kwin.Scripting")
+            scripting.unloadScript(plugin, dbus_interface=SCRIPTING)
         except dbus.DBusException:
             pass
+        if mine:
+            _turn.release()
         os.unlink(path)
         _waiters.pop(token, None)
     if not box:
@@ -202,11 +235,13 @@ def watch_activation(handler) -> None:
             if name:
                 owners.append(name)
         _bus.watch_name_owner("org.kde.KWin", owner)
-    scripting = _bus.get_object("org.kde.KWin", "/Scripting")
+    scripting = _bus.get_object("org.kde.KWin", "/Scripting", introspect=False)
     try:
-        scripting.unloadScript(WATCH_PLUGIN, dbus_interface="org.kde.kwin.Scripting")
+        scripting.unloadScript(WATCH_PLUGIN, dbus_interface=SCRIPTING)
     except dbus.DBusException:
         pass
+    token, ev = uuid.uuid4().hex, threading.Event()
+    _waiters[token] = (ev, [])
     script = WINDOW_FIELDS + """
 function send(w) {
   if (w && w.resourceClass !== "airglide" && (w.normalWindow || w.dialog || w.utility))
@@ -214,12 +249,16 @@ function send(w) {
 }
 workspace.windowActivated.connect(send);
 send(workspace.activeWindow);
-""" % (json.dumps(_bus.get_unique_name()), json.dumps(OBJ_PATH), json.dumps(IFACE))
+callDBus(%s, %s, %s, "result", %s, "1");
+""" % (*[json.dumps(x) for x in (_bus.get_unique_name(), OBJ_PATH, IFACE)] * 2, json.dumps(token))
     path = os.path.join(tempfile.gettempdir(), f"airglide-watch-{os.getuid()}.js")
     with open(path, "w") as f:
         f.write(script)
-    sid = scripting.loadScript(path, WATCH_PLUGIN, dbus_interface="org.kde.kwin.Scripting", signature="ss")
-    _bus.get_object("org.kde.KWin", f"/Scripting/Script{int(sid)}").run(dbus_interface="org.kde.kwin.Script")
+    try:
+        with _turn:
+            _launch(scripting, int(scripting.loadScript(path, WATCH_PLUGIN, dbus_interface=SCRIPTING, signature="ss")), ev)
+    finally:
+        _waiters.pop(token, None)
 
 
 def activate(window_id: str) -> bool:

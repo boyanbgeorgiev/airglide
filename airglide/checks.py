@@ -245,7 +245,9 @@ def _otherwise(host, net: bool = True) -> str:
     """Who turns speech into text when Groq does not, or "" when nobody does."""
     if net and _reserve_set(host):
         return "през Cloudflare"
-    return "през компютъра и бъркам повече" if host.listener._model is not None else ""
+    li = host.listener
+    here = li._model is not None or have_model(str(li.model_size))
+    return "през компютъра и бъркам повече" if here else ""
 
 
 def check_speech(host) -> Result:
@@ -322,6 +324,9 @@ def check_offline(host) -> Result:
         _idle.pop(id(li), None)
         return Result("ok", name, f"модел {size}, зареден")
     here = have_model(size)
+    if here and li.cloud is not None and not getattr(li, "load_error", ""):
+        _idle.pop(id(li), None)
+        return Result("ok", name, f"модел {size}, зарежда се, ако облакът не отговори")
     lock = getattr(li, "_model_lock", None)
     if lock is not None and lock.locked():
         _idle.pop(id(li), None)
@@ -417,7 +422,7 @@ def check_screen(host) -> Result:
     how, t = "", time.monotonic()
     try:
         if not plat.MAC:
-            how = "през KWin" if desktop.kwin_capture() is not None else ""
+            how = "през KWin" if desktop.kwin_capture() or desktop.helper_capture() else ""
         if not how:
             desktop.capture()
     except FileNotFoundError:
@@ -428,6 +433,9 @@ def check_screen(host) -> Result:
     t = time.monotonic() - t
     if plat.MAC:
         return Result("ok", "Снимки на екрана", f"готови за {took(t)}")
+    if not how and t > 1:
+        return Result("warn", "Снимките стават бавно", f"по {took(t)}", "KWin не ми ги дава направо. Излез и влез пак в "
+                      "KDE, а ако не помогне, пусни install.sh.", *AGAIN)
     return Result("ok", "Снимки на екрана", f"{how}, {took(t)}" if how else f"през Spectacle, по-бавно: {took(t)}")
 
 

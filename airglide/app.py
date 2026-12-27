@@ -32,6 +32,7 @@ from .ui.tray import Tray
 from .ui.view import RowSpec, Shown, State, Work
 
 BAR_TOP = 60          # default distance of the bar from the top of the screen: below the title bars
+LOCAL_IDLE = 20 * 60  # the speech model on this computer leaves memory after this long unused (s)
 FOLLOW_UP_WAIT = 8.0  # after an answer the mic listens again this long for a next request
 QT_META, QT_ALT, QT_SPACE = 0x10000000, 0x08000000, 0x20
 # action -> (name, keys, earlier default keys that get moved to the new ones)
@@ -54,6 +55,11 @@ DEEP_WORDS = re.compile(
     r"провери|намери|сравни|организирай|подготви|напиши|създай|задача\w*|всичко|целия|цялото|прочети|"
     r"обясни|анализирай|t3|т3|агент\w*|keep going|continue|finish|set up|fill|upload|publish|create|"
     r"write|check|fix|find|organi[sz]e|task|everything|read|explain|analy[sz]e)(?!\w)")
+# Only "go on", with nothing new to do in it.
+GO_ON = re.compile(r"(?i)\W*((хайде|давай|добре|ок|окей|да|и|ok|okay|yes|please)\W+)*(продължи|продължавай|давай|continue|go on|keep going)"
+                   r"(\W+(давай|нататък|напред|оттам|оттук|от там|от тук|откъдето (спря|беше)|докрай|до края|пак|сега|моля|"
+                   r"с (това|него|нея|тях|задачата)|please|now|from (there|here)|where you (left off|stopped)|"
+                   r"with (it|this|that)))*\W*")
 CONTINUE = ("[continue] You stopped without [DONE] or [NEED_INPUT], so the goal may not be met yet. Check "
             "where things stand (take a screenshot if needed) and keep working towards the goal: if something "
             "failed, try another way. End with [DONE] when it is finished, or [NEED_INPUT] if you really need "
@@ -99,8 +105,8 @@ class Bridge(QObject):
     reply = Signal(str)
     status = Signal(str)
     level = Signal(float)
-    heard = Signal(str)
-    phrase = Signal(str)
+    heard = Signal(str, object)      # the text, and which dictation it is from
+    phrase = Signal(str, object)
     skipped = Signal(float)      # a phrase in another voice was left out (how alike it was)
     done = Signal(str)
     ask = Signal(str)
@@ -124,6 +130,7 @@ class Airglide(QObject):
         super().__init__()
         self.app = app
         first_time = not config.SETTINGS_FILE.exists()
+        _safe(config.keep_private)
         s = self.settings = config.Settings.load()
         if "welcomed" not in s.extra:                   # settings from before the first-run window: they know it already
             s.extra["welcomed"] = not first_time
@@ -244,6 +251,9 @@ class Airglide(QObject):
         self.speech_timer = self._timer(self._apply_speech)
         self.agents_timer = self._timer(lambda: self._when_idle("agents", self._restart_agents))
 
+        self.memory_timer = self._timer(self._free_memory, once=False)
+        self.memory_timer.start(5 * 60 * 1000)
+
         self.tray = Tray(self)
         self.tray.clicked.connect(self.toggle)
 
@@ -334,14 +344,26 @@ class Airglide(QObject):
     def _load_listener(self):
         listener = self.listener
         def load():
-            if listener.cloud and hasattr(listener.cloud, "warm"):
-                _safe(listener.cloud.warm)   # a slow or failing service must not stop the rest
+            # A slow or failing service must not stop the rest.
+            answers = bool(listener.cloud and hasattr(listener.cloud, "warm") and _safe(listener.cloud.warm))
             from . import voice
             if self.settings.only_my_voice and voice.has_profile() and voice.available() \
                     and voice.MODEL_FILE.exists():
                 listener.voice_check = _safe(voice.VoiceCheck)
-            _safe(listener.load)
+            from . import checks
+            # The model on this computer takes half a gigabyte of memory. While the cloud answers it only
+            # has to be on the disk: it loads by itself in a few seconds, if it is ever needed.
+            if not answers:
+                _safe(listener.load)
+            elif not checks.have_model(str(listener.model_size)):
+                _safe(listener.fetch)
         threading.Thread(target=load, daemon=True).start()
+
+    def _free_memory(self):
+        """The model on this computer goes out of memory when the cloud has done without it for a while."""
+        listener, cloud = self.listener, self.listener.cloud
+        if cloud is not None and not self.bar.listening and (_safe(cloud.wait_time) or 0) < 120:
+            threading.Thread(target=lambda: _safe(listener.unload, LOCAL_IDLE), daemon=True).start()
 
     # ----------------------------------------------------------- what the bar shows
     def _render(self):
@@ -882,14 +904,14 @@ class Airglide(QObject):
         def run():
             try:
                 text = listener.listen(on_level=lambda v: self.bridge.level.emit(v),
-                                       on_phrase=lambda t: self.bridge.phrase.emit(t), silence_stop=silence,
+                                       on_phrase=lambda t: self.bridge.phrase.emit(t, rec), silence_stop=silence,
                                        give_up=give_up, quick_first=QUICK_FIRST,
                                        unfinished=unfinished, long_pause=long_pause,
                                        on_rejected=lambda score: self.bridge.skipped.emit(float(score)))
-                self.bridge.heard.emit(text)
+                self.bridge.heard.emit(text, rec)
             except Exception as e:
                 traceback.print_exc()
-                self.bridge.heard.emit("")
+                self.bridge.heard.emit("", rec)
                 self.bridge.reply.emit(f"Микрофонът не проработи: {e}")
 
         threading.Thread(target=run, daemon=True).start()
@@ -918,6 +940,9 @@ class Airglide(QObject):
                 ca.stop()
             if self.agent:
                 self.agent.cancel.set()
+        for a in (self._agents.get(self.req_level.get(d)), self.agent):
+            if a is not None and d is not None:
+                a.withdrawn = d        # if it has read a part of it already
         self.listener.stop(discard=True)
         self.bar.listening = False
         self.rec_id = None
@@ -972,9 +997,9 @@ class Airglide(QObject):
             self.live_status = text
         self._render()
 
-    def _on_phrase(self, text: str):
+    def _on_phrase(self, text: str, rec: int | None = None):
         """A recognised piece of the dictation, while they may still be talking."""
-        if not self.bar.listening or self.rec_id is None:
+        if not self.bar.listening or self.rec_id is None or rec not in (None, self.rec_id):
             return   # cancelled
         said = commands._clean(text)
         if self.question and (said in YES_WORDS or said in NO_WORDS):
@@ -1017,10 +1042,10 @@ class Airglide(QObject):
         self.ahead.add(d)
         self._dispatch(d, "voice", joined)
 
-    def _on_heard(self, text: str):
+    def _on_heard(self, text: str, rec: int | None = None):
         """Recording ended (by itself, by hand or cancelled)."""
-        if not self.bar.listening:
-            return   # cancelled with Esc / ■
+        if not self.bar.listening or rec not in (None, self.rec_id):
+            return   # cancelled with Esc / ■, and maybe the next one is running already
         self.bar.listening = False
         self.last_mouse = time.time()
         d, self.rec_id = self.rec_id, None
@@ -1261,7 +1286,7 @@ class Airglide(QObject):
             _safe(history.add, " ".join(log["ask"]), log["reply"], log["did"], app,
                   steps=log.get("steps"), level=self.req_level.get(d, "").split(":")[0], seconds=log["secs"],
                   status=messages.status_of(log["reply"], bool(log.get("need")), self.cancel.is_set()),
-                  run=(log.get("run") or {}).get("id", ""))
+                  run=(log.get("run") or {}).get("id", ""), conv=log.get("conv", ""))
             self.bridge.command.emit("history-refresh")
             self._read_recent()
 
@@ -1391,6 +1416,8 @@ class Airglide(QObject):
             if level == "deep":
                 self.bridge.status.emit("Мисля по-задълбочено…")
         reply = self._ask_model(text, level)
+        if d not in self.dropped:
+            self.last_level = (level, time.time())
         agent = self._agents.get(level) if self.settings.effective_backend() == "subscription" else self.agent
         did = list(getattr(agent, "actions", [])) if agent is not None else []
         # A task that did things but stopped without saying it is finished or needs them: send it
@@ -1612,12 +1639,20 @@ class Airglide(QObject):
 
     def _ask_model(self, text: str, level: str = "quick") -> str:
         self.model_used = True
+        d = self.cur_id
+
+        def stopped():
+            return self.cancel.is_set() or d in self.dropped
         if self.settings.effective_backend() == "subscription":
             ca = self._code(level)
+            ca.asked_as, ca.called_off = d, stopped
             def answered(t):
                 if t and not is_waiting(t):
                     self.bridge.status.emit(strip_tags(t))
-            return ca.run(text, self.bridge.status.emit, on_answer=answered)
+            reply = ca.run(text, self.bridge.status.emit, on_answer=answered)
+            if d in self.req_log:
+                self.req_log[d]["conv"] = ca.conv
+            return reply
         key = config.get_api_key()
         if not key:
             loose = commands.parse(text)
@@ -1634,6 +1669,7 @@ class Airglide(QObject):
                       target_info=lambda: self.target, dictation=self._dictation_state, request_id=lambda: self.cur_id)
             self.agent = Agent(self.settings, key, env)
         self.agent.settings, self.agent.level = self.settings, level.split(":")[0]
+        self.agent.asked_as, self.agent.called_off = d, stopped
         return self.agent.run(text)
 
     def _warm_model(self):
@@ -1677,6 +1713,9 @@ class Airglide(QObject):
         if mode in ("quick", "deep"):
             return mode
         words = len(text.split())
+        level, when = getattr(self, "last_level", ("", 0.0))
+        if GO_ON.fullmatch(text) and time.time() - when < DEEP_STICKY and level in ("quick", "deep"):
+            return level           # „продължи“: in the conversation that was stopped or has just answered
         if time.time() < self.deep_until and (self.need_input or words <= 8 or DEEP_WORDS.search(text)):
             return "deep"
         if words >= 7 or (words >= 2 and DEEP_WORDS.search(text)):
@@ -1798,8 +1837,13 @@ class Airglide(QObject):
                 return named_t3
             return self._focus_target()
 
+        d = self.cur_id
+
+        def stopped():
+            return self.cancel.is_set() or d in self.dropped
+
         for step in plan.steps:
-            if self.cancel.is_set():
+            if stopped():
                 return "Спрях."
             if step.risky and self.settings.confirm_risky:
                 what = {"ctrl+w": "затворя таба", "close": "затворя прозореца"}.get(step.arg, f"натисна {step.arg}")
@@ -1817,13 +1861,14 @@ class Airglide(QObject):
                     return f"Не намерих „{step.arg}“." if bg else f"I couldn't find {step.arg}."
                 self.bridge.status.emit(f"Отварям {app.name}…")
                 desktop.launch(app)
-                w = desktop.wait_for_window(step.arg, timeout=8) or desktop.wait_for_window(app.name, 2)
+                w = (desktop.wait_for_window(step.arg, timeout=8, stop=self.cancel)
+                     or desktop.wait_for_window(app.name, 2, stop=self.cancel))
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
                     named_t3 = w if desktop.is_protected(w) else None
             elif step.do == "wait_app":
-                w = desktop.wait_for_window(step.arg, timeout=8)
+                w = desktop.wait_for_window(step.arg, timeout=8, stop=self.cancel)
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
@@ -1836,7 +1881,7 @@ class Airglide(QObject):
                     if not app:
                         return f"„{step.arg}“ не е отворено." if bg else f"{step.arg} isn't open."
                     desktop.launch(app)
-                    w = desktop.wait_for_window(step.arg, timeout=8)
+                    w = desktop.wait_for_window(step.arg, timeout=8, stop=self.cancel)
                 if w:
                     kwin.activate(w["id"])
                     self.target = w if self._workable(w) else self.target
@@ -1866,22 +1911,28 @@ class Airglide(QObject):
                     kwin.toggle_maximized(target["id"])
             elif step.do == "url":
                 self.bridge.status.emit("Отварям в Zen…")
-                w = desktop.open_url(step.arg)
+                w = desktop.open_url(step.arg, stop=self.cancel)
                 if w and self._workable(w):
                     self.target = w
             elif step.do == "click_name":
                 from . import a11y
                 target = aim()
                 found = a11y.find(target, step.arg) if target and a11y.available() else []
+                if stopped():               # it may have been looked for for seconds
+                    return "Спрях."
                 if not found:
                     raise NeedModel(step.arg)
                 e = found[0]
                 if not a11y.press(e):
+                    if not a11y.in_window(e, target):
+                        raise NeedModel(step.arg)      # it has to be scrolled to first
                     self.vin.click(e.x, e.y)
                 replies.append(f"Натиснах „{e.name}“." if bg else f"Pressed “{e.name}”.")
             elif step.do == "run":
                 subprocess.Popen(shlex.split(step.arg), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                  start_new_session=True)
+        if stopped():                       # during the last step
+            return "Спрях."
         return " ".join(r for r in replies if r) or ("Готово." if bg else "Done.")
 
     # ----------------------------------------------------------- windows

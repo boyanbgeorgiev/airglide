@@ -72,6 +72,14 @@ class ToolsTest(unittest.TestCase):
             ex.do("click_element", {"name": "OK"})
         ex.env.vin.click.assert_called_once_with(300, 200)
 
+    def test_a_row_scrolled_out_of_view_is_not_clicked(self):
+        ex = executor()
+        with mock.patch.object(a11y, "find", return_value=[elem("list item", "z.txt", 300, 2400)]), \
+                mock.patch.object(a11y, "press", return_value=False), self.assertRaises(ToolError) as e:
+            ex.do("click_element", {"name": "z.txt"})
+        self.assertIn("scrolled out of view", str(e.exception))
+        ex.env.vin.click.assert_not_called()
+
     def test_click_element_not_found_says_to_look(self):
         with mock.patch.object(a11y, "find", return_value=[]), self.assertRaises(ToolError) as e:
             executor().do("click_element", {"name": "Липсва"})
@@ -88,7 +96,7 @@ class ToolsTest(unittest.TestCase):
                                       {"tool": "click_element", "args": {"name": "X"}},
                                       {"tool": "key", "args": {"combo": "Return"}}]})
         self.assertIn("step 2", str(e.exception))
-        ex.env.vin.press.assert_called_with("f5", 1)   # Return never pressed
+        self.assertEqual([c.args for c in ex.env.vin.press.call_args_list], [("ctrl+t", 1), ("f5", 1)])   # no Return
 
     def test_screenshot_after(self):
         shot = mock.Mock(jpeg=b"img", width=10, height=10)

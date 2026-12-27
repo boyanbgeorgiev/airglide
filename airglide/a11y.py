@@ -9,11 +9,17 @@ window's client origin from KWin.
 """
 from __future__ import annotations
 
+import importlib.util
+import json
+import os
 import re
+import select
+import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 MAC = sys.platform == "darwin"   # there: macOS Accessibility (airglide.mac.ax) instead of AT-SPI
 
@@ -26,7 +32,6 @@ CLICKABLE = {"button", "menu button", "switch", "push button", "toggle button", 
              "page tab", "check box", "radio button", "list item", "combo box", "tree item",
              "push button menu", "menu", "table cell"}
 FIELDS = {"entry", "password text", "combo box", "spin button", "text", "editbar"}
-ACTIONS = ("click", "press", "jump", "activate", "toggle", "open", "select", "showmenu")
 MAX_NODES = 4000
 
 _lock = threading.Lock()
@@ -40,7 +45,7 @@ class Elem:
     y: float
     w: float
     h: float
-    acc: object = field(repr=False, default=None)
+    acc: object = field(repr=False, default=None)     # (helper process, number); on a Mac its AXUIElement
     actions: tuple = ()
 
     def label(self) -> str:
@@ -52,8 +57,7 @@ def available() -> bool:
         if MAC:
             from .mac import ax
             return ax.trusted()
-        import pyatspi  # noqa: F401
-        return True
+        return importlib.util.find_spec("pyatspi") is not None    # never loaded here: see atspi.py
     except Exception:
         return False
 
@@ -81,140 +85,92 @@ def norm(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
-def _app_for(win: dict):
-    import pyatspi
-    desk = pyatspi.Registry.getDesktop(0)
-    pid = win.get("pid")
-    want = norm(win.get("app", "")).split(".")[-1]
-    by_name = None
-    for app in desk:
-        try:
-            if pid and app.get_process_id() == pid:
-                return app
-            if want and norm(app.name) == want:
-                by_name = app
-        except Exception:
-            continue
-    return by_name
+class _Helper:
+    """The process that asks the apps (atspi.py): started when needed, gone when idle."""
+    PATIENCE = 25        # seconds for one answer; each app has 1.5 s for each small question
 
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._p: subprocess.Popen | None = None
+        self._buf = b""
 
-def _frame(app, win: dict):
-    import pyatspi
-    title = norm(win.get("title", ""))
-    frames = []
-    for i in range(min(app.childCount, 50)):
-        try:
-            c = app.getChildAtIndex(i)
-            if c is not None:
-                frames.append(c)
-        except Exception:
-            continue
-    for c in frames:
-        try:
-            if title and norm(c.name) == title:
-                return c
-        except Exception:
-            pass
-    for c in frames:
-        try:
-            if c.getState().contains(pyatspi.STATE_ACTIVE):
-                return c
-        except Exception:
-            pass
-    for c in frames:
-        try:
-            if title and norm(c.name) and (norm(c.name) in title or title in norm(c.name)):
-                return c
-        except Exception:
-            pass
-    return frames[0] if len(frames) == 1 else None
+    def _start(self) -> None:
+        root = str(Path(__file__).resolve().parent.parent)
+        self._p = subprocess.Popen([sys.executable, "-m", "airglide.atspi"], cwd=root, bufsize=0,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-
-def _elem(acc, ox: float, oy: float) -> Elem | None:
-    import pyatspi
-    try:
-        role = acc.getRoleName()
-        if role not in ROLES:
+    def _stop(self) -> int | None:
+        """Its exit code if it had left by itself: 0 after being idle."""
+        p, self._p, self._buf = self._p, None, b""
+        if p is None:
             return None
-        name = (acc.name or "").strip()
-        if not name:
-            try:
-                name = (acc.description or "").strip()
-            except Exception:
-                name = ""
-        if not name and role not in FIELDS:
-            return None
-        ext = acc.queryComponent().getExtents(pyatspi.WINDOW_COORDS)
-        if ext.width <= 0 or ext.height <= 0:
-            return None
-        actions = ()
+        for f in (p.stdin, p.stdout):
+            f.close()
         try:
-            a = acc.queryAction()
-            actions = tuple((a.getName(i) or "").lower() for i in range(a.nActions))
-        except Exception:
-            pass
-        return Elem(role, name[:120], ox + ext.x + ext.width / 2, oy + ext.y + ext.height / 2,
-                    ext.width, ext.height, acc, actions)
-    except Exception:
-        return None
+            return p.wait(0.5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+            return None
+
+    def _line(self) -> bytes:
+        end, fd = time.monotonic() + self.PATIENCE, self._p.stdout.fileno()
+        while b"\n" not in self._buf:
+            if not select.select([fd], [], [], max(0.0, end - time.monotonic()))[0]:
+                raise TimeoutError
+            data = os.read(fd, 1 << 16)
+            if not data:
+                raise EOFError
+            self._buf += data
+        line, _, self._buf = self._buf.partition(b"\n")
+        return line
+
+    def ask(self, do: str, of: int | None = None, **q):
+        """The answer; None when there is none. of: the process that knows this element."""
+        with self._lock:
+            for _ in range(2):           # it may have just left, or been brought down by an odd app
+                if of is not None and (self._p is None or self._p.pid != of):
+                    return None
+                try:
+                    if self._p is None:
+                        self._start()
+                    self._p.stdin.write(json.dumps({"do": do, **q}).encode() + b"\n")
+                    got = json.loads(self._line())
+                    if "error" in got:
+                        print(f"accessibility: {do}: {got['error']}", file=sys.stderr, flush=True)
+                    return got.get("ok")
+                except TimeoutError:
+                    print(f"accessibility: no answer to “{do}”", file=sys.stderr, flush=True)
+                    self._p.kill()
+                    self._stop()
+                    return None
+                except (OSError, EOFError, ValueError):
+                    code = self._stop()
+                    if code == 0:
+                        continue
+                    print(f"accessibility: its process ended ({code})", file=sys.stderr, flush=True)
+                    if of is not None:
+                        raise RuntimeError("The accessibility helper stopped in the middle: look at the window to "
+                                           "see whether it was pressed.")
+            return None
 
 
-def _matches(frame) -> list | None:
-    """Everything showing, in one call, where the app supports it (GTK, Firefox, Chromium)."""
-    import pyatspi
-    try:
-        col = frame.queryCollection()
-        rule = col.createMatchRule(pyatspi.StateSet(pyatspi.STATE_SHOWING).raw(), col.MATCH_ALL,
-                                   "", col.MATCH_NONE, [], col.MATCH_NONE, "", col.MATCH_NONE, False)
-        return list(col.getMatches(rule, col.SORT_ORDER_CANONICAL, MAX_NODES, True))
-    except Exception:
-        return None
+_helper = _Helper()
 
 
-def _walk(frame, budget: float) -> list:
-    import pyatspi
-    out, queue, end = [], [frame], time.time() + budget
-    while queue and len(out) < MAX_NODES and time.time() < end:
-        node = queue.pop(0)
-        try:
-            if node is not frame and not node.getState().contains(pyatspi.STATE_SHOWING):
-                continue
-            out.append(node)
-            n = min(node.childCount, 300)
-            queue.extend(c for c in (node.getChildAtIndex(i) for i in range(n)) if c is not None)
-        except Exception:
-            continue
-    return out
-
-
-def elements(win: dict, budget: float = 2.5) -> list[Elem]:
-    """What can be seen in window `win` (a kwin window dict), in reading order."""
+def elements(win: dict, query: str = "", role: str | None = None) -> list[Elem]:
+    """What can be seen in window `win` (a kwin window dict), in reading order; with `query`,
+    only what is named like it."""
     if MAC:
         from .mac import ax
         with _lock:
-            return ax.elements(win, budget)
-    with _lock:
-        app = _app_for(win)
-        if app is None:
-            return []
-        frame = _frame(app, win)
-        if frame is None:
-            return []
-        ox, oy = win.get("cx", win.get("x", 0)), win.get("cy", win.get("y", 0))
-        nodes = _matches(frame)
-        if nodes is None:
-            nodes = _walk(frame, budget)
-        out, seen = [], set()
-        for n in nodes:
-            e = _elem(n, ox, oy)
-            if e is None:
-                continue
-            key = (e.role, e.name, round(e.x), round(e.y))
-            if key in seen:
-                continue
-            seen.add(key)
-            out.append(e)
-        return out
+            return ax.elements(win, 2.5)
+    got = _helper.ask("elements", win=_plain(win), query=query, role=role) or []
+    return [Elem(*e[:6], acc=tuple(e[6:])) for e in got]
+
+
+def _plain(win: dict) -> dict:
+    return {k: win.get(k) for k in ("app", "title", "pid", "x", "y", "cx", "cy") if win.get(k) is not None}
 
 
 def score(e: Elem, query: str) -> float:
@@ -242,23 +198,17 @@ def score(e: Elem, query: str) -> float:
 
 
 def find(win: dict, query: str, role: str | None = None) -> list[Elem]:
-    found = [(score(e, query), i, e) for i, e in enumerate(elements(win))
-             if not role or role in e.role]
+    found = [(score(e, query), i, e) for i, e in enumerate(elements(win, query, role)) if not role or role in e.role]
     found = [t for t in found if t[0] > 0]
     found.sort(key=lambda t: (-t[0], t[1]))
     return [e for _, _, e in found]
 
 
-def _do_action(acc) -> bool:
-    try:
-        a = acc.queryAction()
-        names = [(a.getName(i) or "").lower() for i in range(a.nActions)]
-        for want in ACTIONS:
-            if want in names and a.doAction(names.index(want)):
-                return True
-    except Exception:
-        pass
-    return False
+def in_window(e: Elem, win: dict) -> bool:
+    """False for a row that is scrolled out of view: a click there would land on something else."""
+    if not win.get("w") or not win.get("h"):
+        return True
+    return win["x"] <= e.x <= win["x"] + win["w"] and win["y"] <= e.y <= win["y"] + win["h"]
 
 
 def press(e: Elem) -> bool:
@@ -267,85 +217,16 @@ def press(e: Elem) -> bool:
     if MAC:
         from .mac import ax
         return ax.press(e)
-    acc = e.acc
-    for _ in range(3):
-        if acc is None:
-            break
-        if _do_action(acc):
-            return True
-        try:
-            acc = acc.parent
-            if acc is None or acc.getRoleName() in ("frame", "window", "dialog", "application"):
-                break
-        except Exception:
-            break
-    return False
+    pid, number = e.acc
+    return bool(_helper.ask("press", of=pid, number=number))
 
 
 def focus(e: Elem) -> bool:
     if MAC:
         from .mac import ax
         return ax.focus(e)
-    try:
-        return bool(e.acc.queryComponent().grabFocus())
-    except Exception:
-        return False
-
-
-# Roles whose text is a whole page or panel made of other pieces: read their children instead.
-CONTAINERS = {"frame", "window", "application", "document web", "document frame", "scroll pane",
-              "panel", "filler", "internal frame", "viewport", "embedded", "page tab list", "tool bar",
-              "menu bar", "tree", "table", "list", "form", "landmark", "grouping", "redundant object"}
-EMBED = "\ufffc"   # where a child object sits inside its parent's text
-
-
-def _expand(node, text: str, depth: int = 0) -> str:
-    """A paragraph's text with its inline children (links, bold…) put back where they sit."""
-    if EMBED not in text or depth > 4:
-        return text.replace(EMBED, "")
-    out, k = [], 0
-    for ch in text:
-        if ch != EMBED:
-            out.append(ch)
-            continue
-        try:
-            child = node.getChildAtIndex(k)
-            k += 1
-            t = child.queryText().getText(0, -1) if child is not None else ""
-        except Exception:
-            t = ""
-        out.append(_expand(child, t, depth + 1) if t else "")
-    return "".join(out)
-
-
-def _quick_timeout() -> None:
-    """An app that does not answer (a busy browser tab) must not hold a read up for 25 s."""
-    try:
-        import gi
-        gi.require_version("Atspi", "2.0")
-        from gi.repository import Atspi
-        Atspi.set_timeout(1500, 15000)
-    except Exception:
-        pass
-
-
-def _pages(frame, end: float) -> list:
-    """The web pages showing in a window (role "document web"). Through the app's Collection
-    (one call); a walk would also touch sleeping background tabs, which can hang for seconds."""
-    import pyatspi
-    try:
-        col = frame.queryCollection()
-        rule = col.createMatchRule(pyatspi.StateSet(pyatspi.STATE_SHOWING).raw(), col.MATCH_ALL, {},
-                                   col.MATCH_NONE, [pyatspi.ROLE_DOCUMENT_WEB], col.MATCH_ANY, [],
-                                   col.MATCH_NONE, False)
-        found = list(col.getMatches(rule, col.SORT_ORDER_CANONICAL, 4, True))
-    except Exception:
-        return []
-    return list(reversed(found))   # the stack pops the first page first
-
-
-NAMED = {"image", "link", "push button", "button", "heading", "label", "static", "list item",
-         "page tab", "menu item", "check box", "radio button", "toggle button"}
+    pid, number = e.acc
+    return bool(_helper.ask("focus", of=pid, number=number))
 
 
 def text_of(win: dict, limit: int = 12000, budget: float = 4.0, whole_page: bool = False) -> str:
@@ -357,63 +238,7 @@ def text_of(win: dict, limit: int = 12000, budget: float = 4.0, whole_page: bool
         from .mac import ax
         with _lock:
             return ax.text_of(win, limit, budget)
-    import pyatspi
-    _quick_timeout()
-    with _lock:
-        app = _app_for(win)
-        frame = _frame(app, win) if app is not None else None
-        if frame is None:
-            return ""
-        pages = _pages(frame, time.time() + budget)
-        out, size, end, n = [], 0, time.time() + budget, 0
-        stack = list(pages) or [frame]
-        anywhere = whole_page and bool(pages)   # inside a page, off-screen parts count too
-        last = None
-        while stack and n < MAX_NODES * 2 and time.time() < end and size < limit:
-            node = stack.pop()
-            n += 1
-            try:
-                if node is not frame and node not in pages and not anywhere \
-                        and not node.getState().contains(pyatspi.STATE_SHOWING):
-                    continue
-                role = node.getRoleName()
-            except Exception:
-                continue
-            text = None
-            if role not in CONTAINERS:
-                try:
-                    text = node.queryText().getText(0, -1)
-                except Exception:
-                    text = None
-            line = ""
-            if text and text.replace(EMBED, "").strip():
-                line = re.sub(r"[ \t]+", " ", _expand(node, text)).strip()
-            elif not text and role in NAMED:
-                try:
-                    name = (node.name or "").strip()
-                    leaf = node.childCount == 0
-                except Exception:
-                    name, leaf = "", False
-                if name and (leaf or role in ("image", "heading", "link")):
-                    line = f"[image: {name}]" if role == "image" else name
-            if line:
-                if role == "heading" and not line.startswith("# "):
-                    line = "# " + line
-                elif role in FIELDS:
-                    line = f"[{(node.name or 'field').strip()}: {line}]"
-                if line != last:
-                    out.append(line)
-                    size += len(line) + 1
-                    last = line
-                continue   # its children are inside the text already
-            try:
-                kids = [node.getChildAtIndex(i) for i in range(min(node.childCount, 400))]
-            except Exception:
-                continue
-            stack.extend(c for c in reversed(kids) if c is not None)
-            if not stack and pages and not out:
-                stack, pages, anywhere = [frame], [], False   # the page gave nothing: the whole window
-        return "\n".join(out)[:limit]
+    return _helper.ask("text", win=_plain(win), limit=limit, budget=budget, whole_page=whole_page) or ""
 
 
 def describe(elems: list[Elem], to_image=None, limit: int = 150) -> str:
