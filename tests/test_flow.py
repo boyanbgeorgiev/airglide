@@ -472,7 +472,7 @@ class Flow(unittest.TestCase):
         self.say("Качи новата версия в конзолата.")
         self.ag.talk()
         self.claude().reply("Въведи кода от телефона си. [NEED_INPUT]")
-        self.wait(lambda: self.bar.listening)                         # the follow-up microphone
+        self.wait(lambda: self.bar.listening and self.ag.follow)      # the follow-up microphone, not the first one
         self.ag._on_act("continue")
         self.assertFalse(self.bar.listening)
         self.shows("work")
