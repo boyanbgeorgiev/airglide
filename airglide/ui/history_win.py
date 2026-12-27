@@ -829,7 +829,8 @@ class EntryList(QListView):
         elif plain_key and e.key() in (Qt.Key_Return, Qt.Key_Enter):
             if self.current and not e.isAutoRepeat():
                 self.asked.emit(self.current)
-        elif plain_key and e.key() == Qt.Key_Delete or plat.MAC and e.matches(QKeySequence.DeleteStartOfLine):
+        elif plain_key and e.key() == Qt.Key_Delete or plat.MAC and e.key() == Qt.Key_Backspace \
+                and e.modifiers() == Qt.ControlModifier:        # ⌘⌫: Qt calls ⌘ Control there
             if self.current and not e.isAutoRepeat():
                 self.dropped.emit(self.current)
         elif plain_key and e.key() == Qt.Key_Space:

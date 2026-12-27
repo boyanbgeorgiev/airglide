@@ -263,6 +263,20 @@ class Window(unittest.TestCase):
         QTest.keyClick(w.search, Qt.Key_Escape)
         self.assertFalse(w.isVisible())
 
+    def test_the_delete_key_of_each_system(self):
+        w = self.win
+        w.list.setFocus()
+        with mock.patch.object(hw.plat, "MAC", False):
+            QTest.keyClick(w.list, Qt.Key_Backspace, Qt.ControlModifier)
+            self.assertEqual(len(self.on_disk()), 60)
+            QTest.keyClick(w.list, Qt.Key_Delete)
+            self.assertEqual(len(w.shown), 59)
+            w.undo()
+        with mock.patch.object(hw.plat, "MAC", True):
+            QTest.keyClicks(w.list, " ")                              # any key: none may break it
+            QTest.keyClick(w.list, Qt.Key_Backspace, Qt.ControlModifier)
+        self.assertEqual(len(w.shown), 59)
+
     def test_copy(self):
         w, board = self.win, QGuiApplication.clipboard()
         QTest.keyClick(w.search, Qt.Key_C, Qt.ControlModifier)
