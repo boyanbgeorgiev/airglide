@@ -124,6 +124,7 @@ class Flow(unittest.TestCase):
                   mock.patch.object(A.Airglide, "_warm_model", lambda s: None),
                   mock.patch("airglide.claude_code.CodeAgent", Claude),
                   mock.patch("airglide.a11y.enable", lambda: None),
+                  mock.patch("airglide.t3app.prepare", lambda wanted=True: False),
                   mock.patch.object(config, "SETTINGS_FILE", root / "settings.json"),
                   mock.patch.object(config, "CONFIG_DIR", root),
                   mock.patch.object(history, "FILE", root / "history.jsonl"),

@@ -290,6 +290,9 @@ class Airglide(QObject):
         # Apps fill in their accessibility trees (buttons by name) only while this is on.
         from . import a11y
         threading.Thread(target=lambda: _safe(a11y.enable), daemon=True).start()
+        if not plat.MAC:
+            from . import t3app
+            threading.Thread(target=lambda: _safe(lambda: t3app.prepare(s.ui("t3_readable"))), daemon=True).start()
         threading.Thread(target=lambda: _safe(icons.load_apps), daemon=True).start()
         QTimer.singleShot(50, self, lambda: T.shadow(24, self.bar.devicePixelRatioF()))   # drawn once, before it is needed
         if not s.ui("welcomed"):

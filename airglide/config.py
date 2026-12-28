@@ -58,6 +58,7 @@ class Settings:
         "auto_shrink": True,       # a long task becomes a small pill after 30 s without the mouse
         "suggestions": True,       # ideas and recent requests under the empty field
         "welcomed": False,         # the first-run window was closed or finished
+        "t3_readable": True,       # start T3 Code so that its buttons and text can be read (t3app.py)
     }
 
     def ui(self, name: str):
