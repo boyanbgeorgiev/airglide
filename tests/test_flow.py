@@ -247,6 +247,7 @@ class Flow(unittest.TestCase):
     def test_typed_request_answer_and_history(self):
         self.ag.toggle()
         self.shows("type")
+        self.wait(lambda: self.placed)                                # in a thread of its own
         self.assertTrue(self.placed[-1]["activate"])
         self.bar.field.setText("Провери дали минаха тестовете")
         self.bar.send()
@@ -315,6 +316,7 @@ class Flow(unittest.TestCase):
         self.ag.talk()
         self.shows("listen")
         self.assertTrue(self.bar.listening)
+        self.wait(lambda: self.placed)                                # in a thread of its own
         self.assertFalse(self.placed[-1]["activate"])
         self.say("Провери дали минаха тестовете.")
         ca = self.claude()                                            # it reads along…
