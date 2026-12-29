@@ -101,6 +101,14 @@ class Hearing(Case):
         self.patch(k, "ask_groq", fails(OSError("timeout")))
         self.problem(k.check_speech(host()), "warn", "retry")
 
+    def test_a_locked_wallet_is_not_a_missing_key(self):
+        self.patch(config, "unread", {config.GROQ_USER, config.CLOUDFLARE_USER, config.KEYRING_USER})
+        for r, state in ((k.check_speech(host()), "warn"), (k.check_claude(host(backend="api")), "bad")):
+            self.problem(r, state, "retry")
+            self.assertIn("не се отваря", r.title)
+        self.groq = "gsk_x"
+        self.assertIsNone(k.check_reserve(host(cloudflare_account="a")))
+
     def test_groq_limit(self):
         self.groq = "gsk_x"
         groq = speech.GroqTranscriber("gsk_x")

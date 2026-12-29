@@ -11,6 +11,7 @@ MAC = sys.platform == "darwin"
 
 TALK_KEY = "⌥Space" if MAC else "Meta+Space"
 TOGGLE_KEY = "⌥⌘G" if MAC else "Meta+Alt+G"
+KEYRING = "Keychain" if MAC else "KWallet"      # where the keys are
 
 MAC_NOTE = ("\n\nThis is a Mac: shortcuts use cmd (⌘) where Linux uses ctrl (cmd+t new tab, cmd+w close tab, "
             "cmd+l address bar, cmd+c / cmd+v, cmd+[ back, cmd+r reload, cmd+q quit an app, cmd+space Spotlight); "

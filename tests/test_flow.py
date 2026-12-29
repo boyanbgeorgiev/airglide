@@ -119,7 +119,7 @@ class Flow(unittest.TestCase):
                   mock.patch.object(A.desktop, "apps", lambda: []),
                   mock.patch.object(A.desktop, "find_window", lambda *a, **k: None),
                   mock.patch.object(A.desktop, "clipboard_set", lambda b: None),
-                  mock.patch.object(A.Airglide, "_make_listener", lambda s: self.mic),
+                  mock.patch.object(A.Airglide, "_make_listener", lambda s, keys=True: self.mic),
                   mock.patch.object(A.Airglide, "_load_listener", lambda s: None),
                   mock.patch.object(A.Airglide, "_warm_model", lambda s: None),
                   mock.patch("airglide.claude_code.CodeAgent", Claude),
@@ -157,6 +157,57 @@ class Flow(unittest.TestCase):
             w.deleteLater()
         self.app.sendPostedEvents(None, QEvent.DeferredDelete)
         self.tmp.cleanup()
+
+    # ---- the keys
+    def look(self, is_open):
+        with mock.patch.object(config.wallet, "is_open", lambda: is_open):
+            self.ag._look_for_keys()
+            self.wait(lambda: not self.ag.looking_for_keys)
+        self.spin(.05)
+
+    def test_a_locked_wallet_is_read_once_it_opens(self):
+        ag = self.ag
+        for new in (Mic(), Mic()):
+            with self.subTest(cloud=new.cloud), mock.patch.object(config, "unread", {config.CLOUDFLARE_USER}), \
+                    mock.patch.object(ag, "_apply_speech") as read:
+                ag.wallet_was_open = False
+                self.look(False)
+                read.assert_not_called()
+                self.look(True)
+                read.assert_called_once()
+                self.assertFalse(config.unread)
+
+    def test_open_to_others_but_not_to_airglide(self):
+        """It asks once more, not every three seconds."""
+        ag = self.ag
+        with mock.patch.object(config, "unread", {config.GROQ_USER}), \
+                mock.patch.object(ag, "_apply_speech", side_effect=lambda: config.unread.add(config.GROQ_USER)) as read:
+            for _ in range(4):
+                self.look(True)
+            read.assert_called_once()
+            self.look(False)
+            self.look(True)
+            self.assertEqual(read.call_count, 2)
+
+    def test_nothing_is_asked_while_the_keys_are_known(self):
+        with mock.patch.object(config.wallet, "is_open", side_effect=AssertionError):
+            self.ag._look_for_keys()
+        self.assertFalse(self.ag.looking_for_keys)
+
+    def test_a_new_listener_waits_for_the_end_of_the_dictation(self):
+        ag, old, first, second = self.ag, self.ag.listener, Mic(), Mic()
+        with mock.patch.object(ag, "_apply_speech") as read, mock.patch.object(ag, "_load_listener"):
+            ag.bar.listening = True
+            ag._on_listener(first)
+            ag._on_listener(second)
+            self.spin(1.2)
+            self.assertIs(ag.listener, old)
+            ag.bar.listening = False
+            self.wait(lambda: ag.listener is not old)
+            self.assertIs(ag.listener, second)
+            self.assertIsNone(ag.late)
+            read.assert_not_called()                  # the keys are not read again each second
+        ag.listener = old
 
     # ---- helpers
     def spin(self, s=.05):

@@ -166,6 +166,9 @@ def check_claude(host) -> Result:
         good = Result("ok", "Claude", "през абонамента ти" + (f", {model_name(s.code_model)}" if s.code_model else ""))
         return good if online() else _no_net()
     key = config.get_api_key()
+    if not key and config.KEYRING_USER in config.unread:
+        return Result("bad", f"{plat.KEYRING} не се отваря", "", "API ключът за Claude е там. Дотогава стават само "
+                      "кратките команди.", *AGAIN)
     if not key and s.backend == "api":
         return Result("bad", "Няма API ключ за Claude", why=ONLY_SHORT, button="Добави ключ", action="settings:think")
     if not key:                          # nothing is chosen yet
@@ -260,6 +263,8 @@ def check_speech(host) -> Result:
     other = _otherwise(host)
     state = "warn" if other else "bad"
     until = f"Дотогава слушам {other}." if other else "Дотогава не мога да те чуя."
+    if not key and config.GROQ_USER in config.unread:
+        return Result(state, f"{plat.KEYRING} не се отваря", "", "Ключовете за разпознаване са там. " + until, *AGAIN)
     if not key:
         why = "Слушам през Cloudflare. С Groq е по-точно, и ключът е безплатен." if other == "през Cloudflare" else \
             "Слушам през компютъра и бъркам повече. Ключът е безплатен." if other else \
@@ -286,7 +291,7 @@ def check_reserve(host) -> Result | None:
     if host.settings.speech_service != "groq":
         return None
     if not _reserve_set(host):
-        if not config.get_groq_key():
+        if not config.get_groq_key() or config.CLOUDFLARE_USER in config.unread:
             return None                  # first the main one: check_speech says so
         return Result("warn", "Няма резерва за Groq", why="След лимита му слушам през компютъра и бъркам повече.",
                       button="Добави Cloudflare", action="settings:speech")

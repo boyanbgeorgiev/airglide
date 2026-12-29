@@ -198,6 +198,27 @@ class Keys(Case):
         self.assertEqual(row.field.text(), "")                    # the key is nowhere in the window
         self.assertEqual(row.mode, "have")
 
+    def test_a_wallet_that_opens_later(self):
+        shut = {config.GROQ_USER, config.CLOUDFLARE_USER, config.KEYRING_USER}
+        for name, row, said in (("speech", "groq_key", lambda p: p.groq.accessibleName() + p.cf.accessibleName()),
+                                ("think", "key", lambda p: p.api.state.text())):
+            with self.subTest(name), mock.patch.object(config, "unread", set(shut)):
+                self.keys.update(groq="", api="")
+                page = self.open(name)
+                row = getattr(page, row)
+                self.assertTrue(wait(lambda: row.mode == "edit"))
+                page.tick()
+                self.assertIn("не се отваря", said(page))
+                self.keys.update(groq="gsk_saved", api="sk-ant-saved")
+                config.unread.clear()
+                page.tick()
+                self.assertTrue(wait(lambda: row.mode == "have"))
+                self.assertNotIn("не се отваря", said(page))
+
+    def test_removing_with_a_closed_wallet_is_not_done(self):
+        with mock.patch.object(config, "forget_secret", lambda user, path: False):
+            self.assertFalse(sw.GROQ.forget())         # though it cannot be read either
+
     def test_a_refused_key_is_not_saved(self):
         row = self.open("speech").groq_key
         wait(lambda: row.mode == "edit")

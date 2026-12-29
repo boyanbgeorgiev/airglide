@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import ClassVar
+
+from .kwallet import Closed, KWallet
 
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "airglide"
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "airglide"
@@ -104,19 +107,53 @@ class Settings:
         tmp.replace(SETTINGS_FILE)
 
 
+unread: set[str] = set()        # the keys that could not be looked for: KWallet stayed closed
+wallet = KWallet()
+
+
+def on_kde() -> bool:
+    return (sys.platform.startswith("linux") and "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
+            and "PYTHON_KEYRING_BACKEND" not in os.environ)
+
+
+def _keyrings():
+    """Where the keys may be, KWallet first."""
+    kde = on_kde() and wallet.open()
+    if kde:
+        yield wallet
+    import keyring
+    found = keyring.get_keyring()
+    for ring in getattr(found, "backends", None) or [found]:
+        if not (kde and type(ring).__module__ == "keyring.backends.kwallet"):
+            yield ring
+
+
 def _get_secret(user: str, env: str, path: Path) -> str | None:
-    if os.environ.get(env):
-        return os.environ[env]
+    value = os.environ.get(env) or _in_file(path)
+    if not value:
+        try:
+            value = next(filter(None, (_quiet(r.get_password, KEYRING_SERVICE, user) for r in _keyrings())), None)
+        except Closed:
+            unread.add(user)
+            return None
+        except Exception:           # no keyring
+            pass
+    unread.discard(user)
+    return value or None
+
+
+def _in_file(path: Path) -> str:
+    """The file is there only when no keyring took the key, so it is newer than what a keyring has."""
     try:
-        import keyring
-        value = keyring.get_password(KEYRING_SERVICE, user)
-        if value:
-            return value
-    except Exception:
-        pass
-    try:
-        return path.read_text().strip() or None
+        return path.read_text().strip()
     except OSError:
+        return ""
+
+
+def _quiet(fn, *a):
+    try:
+        return fn(*a)
+    except Exception:
         return None
 
 
@@ -124,19 +161,33 @@ def _set_secret(user: str, path: Path, value: str) -> str:
     """Store a secret. Returns where it went ('keyring' or 'file')."""
     value = value.strip()
     try:
-        import keyring
-        keyring.set_password(KEYRING_SERVICE, user, value)
-        if keyring.get_password(KEYRING_SERVICE, user) == value:
-            if path.exists():
-                path.unlink()
-            return "keyring"
+        for ring in _keyrings():
+            _quiet(ring.set_password, KEYRING_SERVICE, user, value)
+            if _quiet(ring.get_password, KEYRING_SERVICE, user) == value:
+                path.unlink(missing_ok=True)
+                unread.discard(user)
+                return "keyring"
     except Exception:
         pass
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         f.write(value)
+    unread.discard(user)
     return "file"
+
+
+def forget_secret(user: str, path: Path) -> bool:
+    """Take a secret out of every place it may be in. False: KWallet stayed closed, it may still be there."""
+    _quiet(path.unlink)
+    try:
+        for ring in _keyrings():
+            _quiet(ring.delete_password, KEYRING_SERVICE, user)
+    except Closed:
+        return False
+    except Exception:               # no keyring
+        pass
+    return True
 
 
 def get_api_key() -> str | None:

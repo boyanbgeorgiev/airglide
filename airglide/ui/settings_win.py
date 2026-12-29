@@ -37,7 +37,7 @@ PAGES = (("listen", "Слушане", "wave"), ("voice", "Моят глас", "v
          ("reply", "Отговори", "bubble"), ("consent", "Съгласие", "shield"), ("look", "Вид", "look"),
          ("keys", "Клавиши", "keys"), None,
          ("check", "Проверка", "pulse"))
-STORE = "Keychain" if MAC else "KWallet"
+STORE = plat.KEYRING
 OTHER = object()                    # „Друг…“ in a list of models
 PAGE_WIDTH = 720                    # a row longer than this is hard to follow with the eye
 
@@ -99,16 +99,7 @@ class Secret(NamedTuple):
 
     def forget(self) -> bool:
         """Take it out of the keyring and out of the file. False: something still has it."""
-        try:
-            import keyring
-            keyring.delete_password(config.KEYRING_SERVICE, self.user)
-        except Exception:           # it was not there, or no keyring
-            pass
-        try:
-            (config.CONFIG_DIR / self.file).unlink()
-        except OSError:
-            pass
-        return not self.stored()
+        return config.forget_secret(self.user, config.CONFIG_DIR / self.file) and not self.stored()
 
 
 GROQ = Secret("Groq", "GROQ_API_KEY", config.GROQ_USER, "groq_key", "get_groq_key", "set_groq_key", "speech")
@@ -1121,6 +1112,7 @@ class KeyRow(QWidget):
         super().__init__()
         self.page, self.secret, self.test, self.gone, self.account = page, secret, test, gone, account
         self.have: bool | None = None       # None: not known yet
+        self.shut = False                   # it cannot be known: the wallet stays closed
         self.env = False
         self.mode = "read"                  # read, have, edit, test (trying it), sure (really remove it?)
         self.field = Field(placeholder, secret=True, name=name)
@@ -1214,6 +1206,16 @@ class KeyRow(QWidget):
         """Look whether there is a key (the keyring can be slow to answer)."""
         if self.mode in ("read", "have") or self.mode == "edit" and not self.field.text():
             self.page.win.away(lambda: self._look(self.secret), self._looked)
+
+    def none(self) -> str:
+        """Why there is no key."""
+        return f"{STORE} не се отваря" if self.shut else "няма ключ"
+
+    def follow(self):
+        """Once a second: when the wallet opens, it can be seen whether there is a key."""
+        shut, self.shut = self.shut, self.secret.user in config.unread
+        if shut and not self.shut:
+            self.load()
 
     @staticmethod
     def _look(secret: Secret) -> tuple[bool, str]:
@@ -1484,6 +1486,8 @@ class SpeechPage(Page):
         """What each of the three does now. The one in use has the wing."""
         super().tick()
         s, lis = self.s, self.host.listener
+        self.groq_key.follow()
+        self.cf_key.follow()
         cloud = s.speech_service != "local"
         self.local.setChecked(not cloud)
         self.cloud.setChecked(cloud)
@@ -1503,7 +1507,7 @@ class SpeechPage(Page):
         if g is None:
             self.groq.set("off", "гледам за ключ…", "t3", True, None)
         elif not g:
-            self.groq.set("warn" if cloud else "off", "няма ключ", "warn" if cloud else "t3", False, None)
+            self.groq.set("warn" if cloud else "off", self.groq_key.none(), "warn" if cloud else "t3", False, None)
         elif limit and cloud:
             self.groq.set("warn", "лимитът свърши за момента", "warn", bool(c), None)
         else:
@@ -1512,7 +1516,7 @@ class SpeechPage(Page):
         if self.cf_key.have is None:
             self.cf.set("off", "", "t3", True, bool(g) and cloud)
         elif not c:
-            missing = "няма ключ" if not self.cf_key.have else "липсва Account ID"
+            missing = self.cf_key.none() if not self.cf_key.have else "липсва Account ID"
             self.cf.set("warn" if cloud else "off", missing, "warn" if cloud else "t3", False, False)
         else:
             self.cf.set("now" if now == "cloudflare" and cloud else "ok",
@@ -1699,8 +1703,9 @@ class ThinkPage(Page):
         (self.api if api else self.plan).setChecked(True)
         if api != self.was_api:                 # they signed in somewhere else
             self._models()
-        k = self.key.have
-        self.api.set_state("" if k is None else "Ключът е запазен" if k else "Няма ключ",
+        self.key.follow()
+        k, none = self.key.have, self.key.none()
+        self.api.set_state("" if k is None else "Ключът е запазен" if k else none[0].upper() + none[1:],
                            "ok" if k else "warn" if api else "t3")
         self.key_row.setVisible(api)
         self._show_login()

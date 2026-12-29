@@ -117,6 +117,7 @@ class Bridge(QObject):
     listener = Signal(object)    # a new one, with the settings as they are now
     recent = Signal(object)      # their earlier requests, newest first: (text, when)
     keys = Signal()              # the shortcuts are others now
+    unlocked = Signal()          # the wallet with the keys is open
 
 
 class Airglide(QObject):
@@ -142,7 +143,8 @@ class Airglide(QObject):
         self.pointer = Pointer()
         self.placer = Placer(BAR_CAPTION)
         self.speaker = Speaker()
-        self.listener = self._make_listener()
+        # KWallet may still have to start, or to be unlocked: the keys come from a thread (_apply_speech).
+        self.listener = self._make_listener(keys=not config.on_kde())
         self._cloud_warned = ""
         self.target: dict | None = None
         self.front: dict | None = None     # the window they were last in, whatever it is
@@ -231,6 +233,7 @@ class Airglide(QObject):
         b.recent.connect(self._on_recent)
         b.listener.connect(self._on_listener)
         b.keys.connect(self._on_keys)
+        b.unlocked.connect(self._on_unlocked)
         bar = self.bar
         bar.submitted.connect(self.submit)
         bar.act.connect(self._on_act)
@@ -249,6 +252,9 @@ class Airglide(QObject):
         self.autohide = self._timer(self._maybe_hide)
         self.skip_timer = self._timer(self._unskip)
         self.speech_timer = self._timer(self._apply_speech)
+        self.late: Listener | None = None  # a new one, while they are talking to the old
+        self.late_timer = self._timer(lambda: self.late and self._on_listener(self.late))
+        self.wallet_was_open = self.looking_for_keys = False
         self.agents_timer = self._timer(lambda: self._when_idle("agents", self._restart_agents))
 
         self.memory_timer = self._timer(self._free_memory, once=False)
@@ -281,7 +287,12 @@ class Airglide(QObject):
             print("window watch:", e)
 
         # Load the speech model in the background so the first "talk" is quick.
-        self._load_listener()
+        if config.on_kde():
+            first = self.listener
+            self._apply_speech()
+            QTimer.singleShot(5000, self, lambda: self.listener is first and self._load_listener())   # it is locked
+        else:
+            self._load_listener()
         self._warm_model()
         self._read_recent()
         if plat.MAC:   # ask for what macOS must allow: Accessibility, Screen Recording
@@ -324,10 +335,10 @@ class Airglide(QObject):
         t.timeout.connect(fn)
         return t
 
-    def _make_listener(self) -> Listener:
+    def _make_listener(self, keys: bool = True) -> Listener:
         s = self.settings
         cloud = None
-        if s.speech_service == "groq":
+        if keys and s.speech_service == "groq":
             services = []
             key = config.get_groq_key()
             if key:
@@ -425,7 +436,8 @@ class Airglide(QObject):
             s.by_hand = not st.silence_stop
             s.local = engine.startswith("local")
             s.local_wanted = st.speech_service != "groq"
-            s.local_why = listener.cloud_error or "" if listener.cloud else "няма ключ за разпознаване в облака"
+            s.local_why = listener.cloud_error or "" if listener.cloud else \
+                f"{plat.KEYRING} не се отваря" if self._shut() else "няма ключ за разпознаване в облака"
             if self.live_status and not self.live_status.endswith("…"):
                 s.said = self.live_status
         return s
@@ -1457,6 +1469,7 @@ class Airglide(QObject):
     def _every_3s(self):
         self.check_runs()
         self._do_idle()
+        self._look_for_keys()
         later = self.settings.extra.get("later")
         if not later or time.time() < later.get("at", 0) or self.working or self.pending or self.bar.listening:
             return
@@ -1661,6 +1674,8 @@ class Airglide(QObject):
             loose = commands.parse(text)
             if loose and loose.steps and loose.steps[0].do in ("open", "switch"):
                 return f"Не намерих „{loose.steps[0].arg}“."
+            if config.KEYRING_USER in config.unread:
+                return f"{plat.KEYRING} не се отваря, а API ключът ти е там. Отключи го и опитай пак."
             return ("За това ми трябва модел. Избери абонамент или добави API ключ от ⋯ → Настройки. "
                     "Без модел мога: „отвори …“, „нов таб“, „превърти надолу“, сметки и др.")
         if self.agent is None or self.agent.api_key != key:
@@ -2016,10 +2031,38 @@ class Airglide(QObject):
                 self.bridge.listener.emit(new)
         threading.Thread(target=make, daemon=True).start()
 
+    def _shut(self) -> bool:
+        """Keys for the recognition are in a wallet that stays closed."""
+        return self.settings.speech_service == "groq" and not config.unread.isdisjoint(
+            (config.GROQ_USER, config.CLOUDFLARE_USER))
+
+    def _look_for_keys(self):
+        """KWallet stayed closed when keys were needed: once it is open, they are read. Only that
+        counts, not that it is open: it may be open to others and still refuse Airglide."""
+        if not config.unread or self.looking_for_keys:
+            return
+        self.looking_for_keys = True
+
+        def look():
+            was, self.wallet_was_open = self.wallet_was_open, bool(_safe(config.wallet.is_open))
+            self.looking_for_keys = False
+            if self.wallet_was_open and not was:
+                self.bridge.unlocked.emit()
+        threading.Thread(target=look, daemon=True).start()
+
+    def _on_unlocked(self):
+        shut = self._shut()
+        config.unread.clear()
+        if shut:
+            self._apply_speech()
+
     def _on_listener(self, new: Listener):
         if self.bar.listening:
-            self.speech_timer.start(1000)
+            self.late = new
+            self.late_timer.start(1000)
             return
+        self.late = None
+        self.late_timer.stop()
         old, self.listener = self.listener, new
         if (old.model_size, old.language) == (new.model_size, new.language):
             new._model = old._model        # the loaded model stays
